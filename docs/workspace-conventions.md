@@ -241,8 +241,8 @@ so an agent on a gateway profile is reached in its terminal, or through an agent
 conversations are copied as they are, without relinking.
 
 **When a subscription runs out of usage, its agents can move to another** with `ct-profile transfer`. A site that
-runs several subscriptions gives each a **profile manager**, an agent in `<profile>-manager` made by `ct-manager
-init <profile>`. It watches for a subscription that runs out and tells the person, or moves agents itself for a
+runs several subscriptions gives each a **profile manager**, an agent in `<profile>-manager-<host>` made by
+`ct-manager init <profile>` (`HOST` in `managers.conf` names the host; without it, `<profile>-manager`). It watches for a subscription that runs out and tells the person, or moves agents itself for a
 pair the person has armed. Its brief is `docs/profile-managers.md`; the site's policy (order, who may run where,
 groups that move together across hosts) is `<root>/.profiles/managers.conf`.
 

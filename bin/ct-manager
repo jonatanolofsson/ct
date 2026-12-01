@@ -6,7 +6,7 @@
 #   ct-manager watch [<profile>]      wait until that profile's manager has work,
 #                                     print it, exit (run it in the background)
 #   ct-manager init <profile> [<ws>]  make the profile's manager workspace
-#                                     (<profile>-manager) and start its agent
+#                                     (<profile>-manager-<HOST>) and start its agent
 #   ct-manager peers <group> <profile> the managers on other hosts to tell when
 #                                     <group> moved to <profile>
 #
@@ -18,13 +18,19 @@
 # brief is docs/profile-managers.md (installed as
 # ~/.local/share/ct/profile-managers.md).
 #
+# A manager is named <profile>-manager-<HOST>: over Remote Control every
+# manager of every host sits in one list, and the name says which machine it
+# is on. Without HOST it is <profile>-manager, as before.
+#
 # The policy is the site's, in <root>/.profiles/managers.conf (bash, sourced):
+#   HOST=cloud             this host's short name, in its managers' names
 #   MANAGED=(a b c)        the managed profiles, in order of preference
-#   STAYS=('*-manager' x)  workspaces that never move (globs)
+#   STAYS=(x 'y-*')        workspaces that never move (globs); managers never do
 #   ONLY=([p]='glob ...')  profile p hosts only matching workspaces
 #   TOGETHER=([g]='ws ...') group g's workspaces always share one profile,
 #                          on whatever host each runs
-#   PEERS=([g]='name ...') managers on other hosts that move g's members there;
+#   PEERS=([g]='name ...') managers on other hosts that move g's members there
+#                          (by name, so with their host: a-manager-hat);
 #                          {profile} stands for the profile it moved to
 #   MIN_OUTAGE=0           an armed pair waits out a limit that resets sooner
 #                          than this (seconds); 0: it moves at once
@@ -44,7 +50,7 @@ state_dir="$root/.profiles/.managers-state"
 die() { echo "ct-manager: $*" >&2; exit 2; }
 key() { printf '%s' "$1" | tr -c 'A-Za-z0-9' '-'; }
 
-MANAGED=() STAYS=('*-manager') MIN_OUTAGE=0 STAGGER=600
+HOST="" MANAGED=() STAYS=() MIN_OUTAGE=0 STAGGER=600
 declare -A ONLY=() TOGETHER=() PEERS=()
 # shellcheck source=/dev/null
 [[ -f $conf ]] && . "$conf"
@@ -54,9 +60,21 @@ if ((${#MANAGED[@]} == 0)); then   # no policy: every profile with a claude.ai l
   done
 fi
 
-# Globs on purpose: a STAYS or ONLY entry may be a pattern.
+# A profile's manager workspace on this host.
+mgr() { echo "$1-manager${HOST:+-$HOST}"; }
+# The one that exists: while a host's managers are renamed, the old name
+# (<profile>-manager) may still be the live one.
+mgr_ws() { if [[ ! -d $root/$(mgr "$1") && -d $root/$1-manager ]]; then echo "$1-manager"; else mgr "$1"; fi; }
+
+# Globs on purpose: a STAYS or ONLY entry may be a pattern. A manager never
+# moves, by either name, whatever STAYS says.
 # shellcheck disable=SC2053
-stays() { local g; for g in "${STAYS[@]}"; do [[ $1 == $g ]] && return 0; done; return 1; }
+stays() {
+  local g
+  [[ $1 == *-manager || $1 == *-manager-* ]] && return 0
+  for g in "${STAYS[@]}"; do [[ $1 == $g ]] && return 0; done
+  return 1
+}
 # shellcheck disable=SC2053
 may_host() { # workspace profile
   local g; [[ -n ${ONLY[$2]:-} ]] || return 0
@@ -179,8 +197,8 @@ watch() {
               out+=("OUT $p ${rs[$p]} ${movable[*]}"); touch "$mark"
             fi
           fi
-        elif [[ $p != "$me" && -d $root/$p-manager && ! -e $state_dir/wake.$p.$day ]] && last_is_limit "$p-manager" "$p"; then
-          out+=("WAKE $p-manager"); touch "$state_dir/wake.$p.$day"
+        elif [[ $p != "$me" && -d $root/$(mgr_ws "$p") && ! -e $state_dir/wake.$p.$day ]] && last_is_limit "$(mgr_ws "$p")" "$p"; then
+          out+=("WAKE $(mgr_ws "$p")"); touch "$state_dir/wake.$p.$day"
         fi
       done
       # a group apart on this host: the first manager in MANAGED says so, daily
@@ -216,7 +234,7 @@ init() {
   local p="${1:-}" ws="${2:-}" brief cfg
   [[ -n $p ]] || die "usage: ct-manager init <profile> [<workspace>]"
   [[ -d $root/.profiles/$p/claude ]] || die "no profile $p (ct-profile new $p, and sign it in)"
-  ws="${ws:-$p-manager}"
+  ws="${ws:-$(mgr "$p")}"
   brief="$HOME/.local/share/ct/profile-managers.md"
   [[ -f $brief ]] || brief="$(dirname "$(readlink -f "$0")")/../docs/profile-managers.md"
   [[ -f $brief ]] || die "no profile-managers.md brief (reinstall ct)"

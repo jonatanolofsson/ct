@@ -135,6 +135,36 @@ watch_as() { run timeout 5 "$REPO/bin/ct-manager" watch "$1"; }
   [ "$status" -eq 124 ]
 }
 
+@test "watch: with HOST, a manager is <profile>-manager-<HOST>, and the old name still wakes until renamed" {
+  printf 'HOST=cloud\nMANAGED=(a b c)\n' > "$P/managers.conf"
+  ws a-manager a
+  said a a-manager '-5 hours' "You've hit your 5-hour limit · resets $(date -u -d '-30 min' '+%-I:%M%P') (UTC)"
+  watch_as b
+  [ "$output" = "WAKE a-manager" ]
+  rm -rf "$P/.managers-state"
+  ws a-manager-cloud a
+  said a a-manager-cloud '-5 hours' "You've hit your 5-hour limit · resets $(date -u -d '-30 min' '+%-I:%M%P') (UTC)"
+  watch_as b
+  [ "$output" = "WAKE a-manager-cloud" ]
+}
+
+@test "watch: a manager never moves by either name, though STAYS does not list it" {
+  printf 'HOST=cloud\nMANAGED=(a b c)\nSTAYS=(mine)\n' > "$P/managers.conf"
+  ws a-manager-cloud a; ws a-manager a
+  said a a-manager-cloud '-10 min' "$(weekly '+2 days')"
+  echo 'a b' > "$P/managers.armed"
+  watch_as b
+  [ "$status" -eq 124 ]
+}
+
+@test "init with HOST makes <profile>-manager-<HOST>" {
+  printf 'HOST=cloud\nMANAGED=(a b c)\n' > "$P/managers.conf"
+  run "$REPO/bin/ct-manager" init b
+  [ "$status" -eq 0 ]
+  grep -qx 'ct_profile=b' "$R/b-manager-cloud/.envrc"
+  grep -q 'new-session -d -s claude-b-manager-cloud' "$TMUX_STUB_LOG"
+}
+
 @test "peers names the other hosts' managers for a group's move" {
   printf 'MANAGED=(a b)\nPEERS=([g]="{profile}-manager-far other")\n' > "$P/managers.conf"
   run "$REPO/bin/ct-manager" peers g b
