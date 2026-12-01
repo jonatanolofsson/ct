@@ -122,6 +122,16 @@ copy_conversations() { # workspace-dir profile org (empty: a plain copy)
     copy_uploads "$id" "$new" "$name"
     lines="$(wc -l < "$to/$new.jsonl")"
     if (( lines >= rc_scan_lines )); then
+      # Last resort: the file-history rows, /rewind's checkpoints of edited
+      # files. Claude Code leaves them out of its own copies too; the
+      # conversation itself stays whole.
+      grep -Ev '^\{"type":"file-history-(snapshot|delta)"' "$to/$new.jsonl" > "$to/$new.jsonl.ct-tmp" || true
+      touch -r "$to/$new.jsonl" "$to/$new.jsonl.ct-tmp"
+      mv "$to/$new.jsonl.ct-tmp" "$to/$new.jsonl"
+      echo "ct-profile: $new had $lines lines; left out its file checkpoints to stay under Remote Control's scan, so /rewind cannot restore files edited before the transfer" >&2
+      lines="$(wc -l < "$to/$new.jsonl")"
+    fi
+    if (( lines >= rc_scan_lines )); then
       echo "ct-profile: $new still has $lines lines; Remote Control will show it without its history (it scans at most $rc_scan_lines)" >&2
     fi
   done
@@ -132,12 +142,22 @@ copy_conversations() { # workspace-dir profile org (empty: a plain copy)
 # transcript for another account's rows, and it stops after 100 000 lines. A
 # longer transcript has its history withheld as a precaution, with no message
 # saying so. A moved conversation always gets a new remote session, so a long
-# one would always come up empty. Most of the length is rows Claude Code
-# appends again on every turn, of which only the last counts: the title, the
-# agent name, the mode, the last prompt. Keeping only the last of each took a
-# conversation of 113 000 lines to 79 000 without touching a message.
+# one would always come up empty. So the copy leaves out what Claude Code
+# itself leaves out of a transcript it copies (its own row-type table, read
+# from claude 2.1.333), and never a message:
+#   - rows it ignores on load (`left_out`): the per-request records, which are
+#     a third of a long transcript (106 850 lines of one were 30 566 of them,
+#     plus 4 475 queue operations). Except the newest request of the main
+#     thread: ct reads its model and effort to resume with (bin/ct).
+#   - rows it writes again on every turn, of which only the newest counts
+#     (`last_wins`): the newest per conversation id, or per leafUuid for a
+#     summary. A row without that key stays, as Claude Code keeps it.
+#   - attribution-snapshot, of which it keeps the newest.
+# If the copy is still too long, copy_conversations leaves out the file
+# checkpoints as well, and says so.
 rc_scan_lines=100000
-last_wins='custom-title|agent-name|permission-mode|mode|atis-latch|last-prompt'
+left_out='queue-operation|api-request|api-request-resumed|api-request-shape|api-request-blob|frame-link|observer-ref|continued-in|resume-head-vouch|host-row'
+last_wins='custom-title|ai-title|tag|relocated|agent-name|agent-color|agent-setting|mode|permission-mode|isolation-latch|dev-mods|atis-latch|worktree-state|tools-used|derived-from|summary|repl-mode|hybrid-organization|last-prompt'
 
 own_copy() { # src dst old-id new-id: one transcript, rewritten for the profile's account (org, name: the caller's)
   # Rows are matched from the start of the line: a turn that only quotes one
@@ -147,8 +167,19 @@ own_copy() { # src dst old-id new-id: one transcript, rewritten for the profile'
     | sed -e "$(upload_paths "$3" "$4" "$name")" -e "s/$3/$4/g" \
           -e "s/\"attachment\":{\"type\":\"credential_org\",\"organizationUuid\":\"[0-9a-f-]*\"/\"attachment\":{\"type\":\"credential_org\",\"organizationUuid\":\"$org\"/g" \
           -e "s/\"preCompactOrganizations\":\[[^]]*\]/\"preCompactOrganizations\":[\"$org\"]/g" \
-    | tac | awk -v lw="$last_wins" '
-        match($0, "^[{]\"type\":\"(" lw ")\"") { t = substr($0, 10, RLENGTH - 10); if (seen[t]++) next }
+    | tac | awk -v gone="^(${left_out})\$" -v lw="^(${last_wins})\$" '
+        # Newest first (tac): the first of a kind seen is the one to keep.
+        !match($0, /^[{]"type":"[^"]*"/) { print; next }
+        { t = substr($0, 10, RLENGTH - 10) }
+        t ~ gone {
+          if (t == "api-request" && !model && index($0, "\"querySource\":\"repl_main_thread\"")) { model = 1; print }
+          next
+        }
+        t ~ lw {
+          f = (t == "summary") ? "leafUuid" : "sessionId"
+          if (match($0, "\"" f "\":\"[^\"]*\"") && seen[t, substr($0, RSTART, RLENGTH)]++) next
+        }
+        t == "attribution-snapshot" && attribution++ { next }
         { print }' | tac > "$2" || true
   chmod --reference="$1" "$2"
   touch -r "$1" "$2"   # ct resumes the newest transcript: keep their order
