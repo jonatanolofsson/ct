@@ -227,10 +227,14 @@ relinking hands a conversation's whole history to the target account.
 
 **A long conversation comes up empty all the same.** Before Claude Code back-fills a new remote session it scans
 the transcript for another account's rows, and it stops after 100 000 lines. A longer transcript has its history
-withheld, with no message saying so. Most of the length is rows Claude Code appends again on every turn (the
-title, the agent name, the mode, the last prompt), and relinking keeps only the last of each: that took one
-conversation from 113 000 lines to 79 000 without touching a message. If a transcript is still over the limit
-afterwards, the transfer says so. The back-fill itself is capped by Claude Code at the last 200 events.
+withheld, with no message saying so. Most of the length is bookkeeping, and relinking leaves out what Claude Code
+itself leaves out of a transcript it copies, never a message: the per-request records and queue operations, which
+it ignores on load (all but the newest request of the main thread, which ct reads to resume on the same model and
+effort), and all but the newest of the rows it writes again on every turn (the title, the agent name, the mode, the
+last prompt). One conversation of 16 000 lines became 9 000, its messages byte for byte the same. If a copy is
+still over the limit, the transfer leaves out its file checkpoints too, and says so: `/rewind` then cannot restore
+files edited before the transfer. If even that is not enough, it says so as well. The back-fill itself is capped by
+Claude Code at the last 200 events.
 
 **A gateway profile has no Remote Control.** Claude Code offers Remote Control only through `api.anthropic.com`,
 so an agent on a gateway profile is reached in its terminal, or through an agent that is on Remote Control. Its

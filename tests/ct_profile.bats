@@ -263,6 +263,57 @@ owned_transcript() { # dir id: a conversation that also names its old account an
     and (.[-1].type == "last-prompt")' "$f"
 }
 
+@test "a relinking transfer leaves out the rows Claude Code ignores, but the newest main-thread request" {
+  "$REPO/bin/ct-profile" new acme
+  signed_in acme
+  key="$(printf '%s' "$HOME/dev/agent-alpha" | tr -c 'A-Za-z0-9' '-')"
+  d="$HOME/.claude/projects/$key"; id=11111111-1111-1111-1111-111111111111
+  other=22222222-2222-2222-2222-222222222222
+  mkdir -p "$d"
+  {
+    for i in 1 2 3; do
+      echo '{"parentUuid":null,"type":"user","uuid":"m'"$i"'","sessionId":"'"$id"'","message":"turn '"$i"'"}'
+      echo '{"type":"queue-operation","operation":"enqueue","sessionId":"'"$id"'"}'
+      echo '{"type":"api-request-blob","hash":"h'"$i"'","sessionId":"'"$id"'"}'
+      echo '{"type":"api-request","querySource":"repl_main_thread","params":{"model":"model-'"$i"'","effort":"high"},"sessionId":"'"$id"'"}'
+      echo '{"type":"api-request","querySource":"agent","params":{"model":"helper"},"sessionId":"'"$id"'"}'
+      echo '{"type":"summary","summary":"part '"$i"'","leafUuid":"m'"$i"'"}'
+      echo '{"type":"custom-title","customTitle":"alpha","sessionId":"'"$id"'"}'
+      echo '{"type":"custom-title","customTitle":"fork","sessionId":"'"$other"'"}'
+      echo '{"type":"file-history-snapshot","messageId":"m'"$i"'","snapshot":{}}'
+    done
+  } > "$d/$id.jsonl"
+  run "$REPO/bin/ct-profile" transfer "$HOME/dev/agent-alpha" acme
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"file checkpoints"* ]]
+  f="$(ls "$P/acme/claude/projects/$key"/*.jsonl)"
+  jq -e -s '(map(select(.type == "user")) | length == 3)
+    and (map(select(.type == "queue-operation" or .type == "api-request-blob")) | length == 0)
+    and (map(select(.type == "api-request")) | length == 1
+         and .[0].querySource == "repl_main_thread" and .[0].params.model == "model-3")
+    and (map(select(.type == "summary")) | length == 3)
+    and (map(select(.type == "custom-title")) | length == 2)
+    and (map(select(.type == "file-history-snapshot")) | length == 3)' "$f"
+}
+
+@test "a relinking transfer leaves out the file checkpoints of a transcript still too long, and says so" {
+  "$REPO/bin/ct-profile" new acme
+  signed_in acme
+  key="$(printf '%s' "$HOME/dev/agent-alpha" | tr -c 'A-Za-z0-9' '-')"
+  d="$HOME/.claude/projects/$key"; id=11111111-1111-1111-1111-111111111111
+  mkdir -p "$d"
+  {
+    yes '{"parentUuid":null,"type":"user","message":"x","sessionId":"'"$id"'"}' | head -60000
+    yes '{"type":"file-history-snapshot","messageId":"m","snapshot":{}}' | head -50000
+  } > "$d/$id.jsonl"
+  run "$REPO/bin/ct-profile" transfer "$HOME/dev/agent-alpha" acme
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"left out its file checkpoints"* ]]
+  [[ "$output" != *"without its history"* ]]
+  f="$(ls "$P/acme/claude/projects/$key"/*.jsonl)"
+  [ "$(wc -l < "$f")" -eq 60000 ]
+}
+
 @test "a relinking transfer warns when a transcript is still too long for Remote Control's scan" {
   "$REPO/bin/ct-profile" new acme
   signed_in acme
