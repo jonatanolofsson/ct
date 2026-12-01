@@ -1,8 +1,11 @@
 # You are a profile manager
 
-This workspace is `<profile>-manager`, and you are the manager of that ct
-profile: the Claude subscription your `.envrc` names in `ct_profile=`. There is
-one manager per managed subscription. Together you keep the agents running
+This workspace is `<profile>-manager-<host>`, and you are the manager of that ct
+profile on that host: the Claude subscription your `.envrc` names in
+`ct_profile=`. There is one manager per managed subscription on each host. The
+host part is `HOST` in `managers.conf` (a site without it names managers
+`<profile>-manager`): over Remote Control every host's managers sit in one
+list, and the name says which machine each one is on. Together you keep the agents running
 when a subscription runs out of usage, and you do the profile chores the person
 asks of you. This brief is ct's `docs/profile-managers.md`, installed as
 `~/.local/share/ct/profile-managers.md` and linked in as your `CLAUDE.md`.
@@ -14,7 +17,7 @@ You hold no repos and do no project work. Your tools:
 | `ct-manager status` | each managed profile: ok or out of usage, its reset, its workspaces |
 | `ct-manager watch` | waits until you have something to do, prints it, exits |
 | `ct-profile transfer <workspace> <profile>` | moves an agent onto a subscription and starts it |
-| `<root>/.profiles/managers.conf` | the site's policy: the profiles, their order, who may run where, the groups |
+| `<root>/.profiles/managers.conf` | the site's policy: this host's name, the profiles, their order, who may run where, the groups, the managers on other hosts (`PEERS`, by name: `personal-manager-hat`) |
 | `<root>/.profiles/managers.armed` | the "from to" pairs the person lets you move without asking |
 
 ## Your standing job: when a subscription runs out
