@@ -157,12 +157,33 @@ state="${CT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ct}"
 records="$state/agents"
 pins="$state/sessions"
 
+# The workspace a directory belongs to: a pinned session may live in a worktree
+# deep inside one, and it runs on that workspace's Claude, as in ct.
+ws_of() { # dir -> workspace dir
+  local r="${1#"$HOME/dev/"}"
+  if [[ $1 == "$HOME/dev/"* ]]; then printf '%s/dev/%s' "$HOME" "${r%%/*}"; else printf '%s' "$1"; fi
+}
+
 # Which Claude config a workspace's agent uses: its profile's, or ~/.claude.
 # Same rule as ct's claude_dir(); see there.
-claude_dir() { # workspace dir -> config dir
-  local p=""
-  [[ -f "$1/.envrc" ]] && p=$(sed -n 's/^ct_profile=\([a-z0-9-]*\)$/\1/p' "$1/.envrc" | head -1)
-  if [[ -n $p ]]; then printf '%s/.profiles/%s/claude' "${1%/*}" "$p"; else printf '%s/.claude' "$HOME"; fi
+claude_dir() { # dir (a workspace, or inside one) -> config dir
+  local p="" w
+  w="$(ws_of "$1")"
+  [[ -f "$w/.envrc" ]] && p=$(sed -n 's/^ct_profile=\([a-z0-9-]*\)$/\1/p' "$w/.envrc" | head -1)
+  if [[ -n $p ]]; then printf '%s/.profiles/%s/claude' "${w%/*}" "$p"; else printf '%s/.claude' "$HOME"; fi
+}
+
+# Where else a conversation is, when its own Claude does not hold it: the
+# machine's ~/.claude or a profile. Nothing: nowhere.
+held_elsewhere() { # dir id
+  local k f
+  k="$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '-')"
+  for f in "$HOME/.claude/projects/$k/$2.jsonl" "$HOME"/dev/.profiles/*/claude/projects/"$k/$2.jsonl"; do
+    [[ -e $f ]] || continue
+    if [[ $f == "$HOME/.claude/"* ]]; then echo "the machine's ~/.claude"; else f="${f#"$HOME/dev/.profiles/"}"; echo "profile ${f%%/*}"; fi
+    return 0
+  done
+  return 1
 }
 
 # Where Claude keeps a directory's transcripts: every character that is not a
@@ -324,7 +345,7 @@ launch() { # agent session-id display-name
 }
 
 run_round() {
-  local u a port name lbl display dir sid out note problem since="" started=0 skipped=0 failed=0 warned=0 us=()
+  local u a port name lbl display dir sid out note problem where since="" started=0 skipped=0 failed=0 warned=0 us=()
   wake=()
   # The wake message (ct's wake_text): every agent this pass RESUMES is told
   # what happened. ct decides restart-vs-died from this and the conversation's
@@ -352,6 +373,18 @@ run_round() {
 
     if [[ ! -d $dir ]]; then
       log "$lbl: WARNING — its directory $dir is gone; not started (CT_SESSION_ID=$sid CT_NAME=$display CT_AGENT_FORGET=1 ct forgets it)"
+      warned=$((warned+1)); continue
+    fi
+
+    # A pinned session whose conversation its Claude does not hold would fail in
+    # ct every pass, under a message about the wrong directory. Say what it is:
+    # a record left on an id a transfer relinked, or a conversation elsewhere.
+    if [[ $a == claude && -n $sid && ! -e "$(transcripts "$dir")/$sid.jsonl" ]]; then
+      if where=$(held_elsewhere "$dir" "$sid"); then
+        log "$lbl: WARNING — its conversation $sid is in $where, not on its workspace's Claude; not started (transfer it, or CT_SESSION_ID=$sid CT_NAME=$display CT_AGENT_FORGET=1 ct forgets it)"
+      else
+        log "$lbl: WARNING — its conversation $sid is in no profile (a transfer relinked it under a new id?); not started (CT_SESSION_ID=$sid CT_NAME=$display CT_AGENT_FORGET=1 ct forgets it)"
+      fi
       warned=$((warned+1)); continue
     fi
 
