@@ -173,6 +173,34 @@ watch_as() { run timeout 5 "$REPO/bin/ct-manager" watch "$1"; }
   [ -z "$output" ]
 }
 
+@test "notify hands a group's message to the target's manager on this host, whose watch says NOTIFY once" {
+  printf 'HOST=cloud\nMANAGED=(a b c)\nPEERS=([g]="{profile}-manager-hat {profile}-manager-bol")\n' > "$P/managers.conf"
+  ws b-manager-cloud b
+  run "$REPO/bin/ct-manager" notify g b
+  [ "$status" -eq 0 ]
+  [[ $output == "b-manager-cloud tells b-manager-hat b-manager-bol"* ]]
+  watch_as b
+  [ "$output" = "NOTIFY g b b-manager-hat b-manager-bol" ]
+  watch_as b
+  [ "$status" -eq 124 ]
+  watch_as a
+  [ "$status" -eq 124 ]
+}
+
+@test "notify without the target's manager on this host says to tell the person" {
+  printf 'HOST=cloud\nMANAGED=(a b c)\nPEERS=([g]="{profile}-manager-hat")\n' > "$P/managers.conf"
+  run "$REPO/bin/ct-manager" notify g b
+  [ "$status" -eq 3 ]
+  [[ $output == "no manager of b on this host (b-manager-cloud)"*"tell the person"*"b-manager-hat"* ]]
+  [ -z "$(ls "$P/.managers-state" 2>/dev/null)" ]
+}
+
+@test "notify for a group without peers has nobody to tell" {
+  run "$REPO/bin/ct-manager" notify g b
+  [ "$status" -eq 0 ]
+  [[ $output == *"nobody to tell"* ]]
+}
+
 @test "init makes the manager workspace with the brief, trusted, and starts it on the profile" {
   run "$REPO/bin/ct-manager" init b
   [ "$status" -eq 0 ]

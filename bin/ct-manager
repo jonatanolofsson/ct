@@ -9,6 +9,9 @@
 #                                     (<profile>-manager-<HOST>) and start its agent
 #   ct-manager peers <group> <profile> the managers on other hosts to tell when
 #                                     <group> moved to <profile>
+#   ct-manager notify <group> <profile> after moving <group> here to <profile>:
+#                                     hand the telling to <profile>'s manager
+#                                     on this host
 #
 # A profile is one Claude subscription (docs/workspace-conventions.md). When one
 # runs out of usage, its agents can move to another with `ct-profile transfer`,
@@ -143,6 +146,28 @@ last_is_limit() { # workspace profile: did its agent last stop on a usage limit?
     tail -1 | grep -q "^<synthetic>	.*hit your .*limit"
 }
 
+# Remote Control, which carries messages between agents, lists one claude.ai
+# account's sessions only: a manager reaches the managers under its own
+# profile's account, and no others, not even on its own host. The peers that
+# move a group's members on other hosts are <profile>'s managers there, under
+# <profile>'s account. So the message goes from <profile>'s manager on this
+# host, whoever moved the group: the mover leaves a note (notify), and that
+# manager's watch hands it the job (NOTIFY). PEERS assumes a profile of one
+# name is the same account on every host.
+notify() {
+  local g="${1:-}" p="${2:-}" m n
+  [[ $g =~ ^[A-Za-z0-9_-]+$ && $p =~ ^[a-z0-9-]+$ ]] || die "usage: ct-manager notify <group> <profile>"
+  n="$(peers "$g" "$p" | tr '\n' ' ')"; n="${n% }"
+  [[ -n $n ]] || { echo "no managers on other hosts for $g (PEERS in $conf): nobody to tell"; return 0; }
+  m="$(mgr_ws "$p")"
+  if [[ ! -d $root/$m ]]; then
+    echo "no manager of $p on this host ($m), and only a manager under $p's account can reach $n: tell the person that $g moved to $p and that $n should move its members there too"
+    return 3
+  fi
+  mkdir -p "$state_dir"; date -u +%FT%TZ > "$state_dir/notify.$g.$p"
+  echo "$m tells $n (its watch prints NOTIFY $g $p)"
+}
+
 # watch: print work for <me>'s manager and exit; nothing to do, check again.
 #   TAKE <workspace> <from> [<group>]   armed "<from> <me>": switch it to me now
 #   OUT <from> <reset> <workspaces>     nothing armed (or it resets soon): tell the
@@ -151,8 +176,11 @@ last_is_limit() { # workspace profile: did its agent last stop on a usage limit?
 #   SPLIT <group> <ws>=<profile> ...    a group's workspaces here are apart
 #   WAKE <manager>                      its profile reset, but it last stopped on
 #                                       the limit: message it to watch again
+#   NOTIFY <group> <me> <manager> ...   <group> moved to me on this host: tell
+#                                       those managers on other hosts, which
+#                                       share my account
 watch() {
-  local me="${1:-}" p q ws g now left age first rank mine mark day
+  local me="${1:-}" p q ws g now left age first rank mine mark day f
   [[ -n $me ]] || me="$(basename "$(dirname "${CLAUDE_CONFIG_DIR:-}")")"
   [[ " ${MANAGED[*]} " == *" $me "* ]] || die "'$me' is not a managed profile (MANAGED in $conf)"
   mkdir -p "$state_dir"
@@ -164,6 +192,12 @@ watch() {
       for ws in $w; do where[$ws]=$p; done
     done < <(status)
     now=$(date -u +%s); day=$(date -u +%F)
+    for f in "$state_dir"/notify.*."$me"; do
+      [[ -f $f ]] || continue
+      g="${f##*/notify.}"; g="${g%."$me"}"
+      out+=("NOTIFY $g $me $(peers "$g" "$me" | tr '\n' ' ')"); out[-1]="${out[-1]% }"
+      rm -f "$f"
+    done
     if [[ ${st[$me]:-} == ok ]]; then
       for p in "${MANAGED[@]}"; do
         if [[ ${st[$p]} == out ]]; then
@@ -254,6 +288,7 @@ case "${1:-}" in
   watch)  shift; watch "$@" ;;
   init)   shift; init "$@" ;;
   peers)  shift; peers "$@" ;;
+  notify) shift; notify "$@" ;;
   -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
-  *) die "usage: ct-manager status | watch [<profile>] | init <profile> [<workspace>] | peers <group> <profile>" ;;
+  *) die "usage: ct-manager status | watch [<profile>] | init <profile> [<workspace>] | peers <group> <profile> | notify <group> <profile>" ;;
 esac
