@@ -501,3 +501,36 @@ ENVRC
   [ "$status" -eq 0 ]
   [[ $output == *"history moves from a@example.com's account to b@example.org's"* ]]
 }
+
+trust_dialog() { printf ' Quick safety check: Is this a project you created or one you trust?\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel\n'; }
+
+@test "a transfer whose trust entry is overwritten before the start writes it again and starts again" {
+  export DIRENV_STUB_SOURCE=1 TMUX_STUB_SCREENS="$BATS_TEST_TMPDIR/screens" CT_TRANSFER_TRUST_WAIT=2 CT_TRANSFER_SETTLE=0
+  mkdir -p "$TMUX_STUB_SCREENS"
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  ws_in_profile work old >/dev/null
+  # the old agent, stopped; then the first start meets the dialog, the second does not
+  trust_dialog > "$TMUX_STUB_SCREENS/claude-work.next"
+  printf '──────────── work ─\n❯ \n────────────\n' > "$TMUX_STUB_SCREENS/claude-work.next.next"
+  run "$REPO/bin/ct-profile" transfer work new
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'new-session -d -s claude-work' "$TMUX_STUB_LOG")" = 2 ]
+  [[ $output == *"transferred from old to new and started" ]]
+  [[ $output != *"trust dialog"* ]]
+  jq -e '.projects["'"$HOME/dev/work"'"].hasTrustDialogAccepted' "$P/new/claude/.claude.json"
+}
+
+@test "a transfer that still meets the trust dialog after three starts says so, and never answers it" {
+  export DIRENV_STUB_SOURCE=1 TMUX_STUB_SCREENS="$BATS_TEST_TMPDIR/screens" CT_TRANSFER_TRUST_WAIT=1 CT_TRANSFER_SETTLE=0
+  mkdir -p "$TMUX_STUB_SCREENS"
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  ws_in_profile work old >/dev/null
+  trust_dialog > "$TMUX_STUB_SCREENS/claude-work"
+  run "$REPO/bin/ct-profile" transfer work new
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'new-session -d -s claude-work' "$TMUX_STUB_LOG")" = 3 ]
+  [[ $output == *"waits at the trust dialog"* ]]
+  ! grep -q 'send-keys' "$TMUX_STUB_LOG"
+}
