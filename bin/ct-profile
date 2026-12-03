@@ -248,15 +248,22 @@ transfer() { # workspace profile
   before="$(envof)"
 
   # Trust and onboarding in the target, so the agent starts without a dialog.
+  # Written now and again just before the start: a Claude Code already running
+  # on the target (an agent moved a moment ago, its manager) saves the whole
+  # .claude.json from the copy it read at its own start, and that drops an
+  # entry written in between.
   cfg="$root/.profiles/$to/claude/.claude.json"
   [[ -f $src ]] || src=/dev/null
-  [[ -f $cfg ]] || echo '{}' > "$cfg"
-  jq --slurpfile s <(cat "$src" 2>/dev/null || echo '{}') --arg k "$d" '
-    .hasCompletedOnboarding = true
-    | .projects[$k] = ((.projects[$k] // {}) + (($s[0] // {}).projects[$k] // {})
-                       + {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true})' \
-    "$cfg" > "$cfg.ct-tmp"
-  chmod 600 "$cfg.ct-tmp"; mv "$cfg.ct-tmp" "$cfg"
+  grant_trust() {
+    [[ -f $cfg ]] || echo '{}' > "$cfg"
+    jq --slurpfile s <(cat "$src" 2>/dev/null || echo '{}') --arg k "$d" '
+      .hasCompletedOnboarding = true
+      | .projects[$k] = ((.projects[$k] // {}) + (($s[0] // {}).projects[$k] // {})
+                         + {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true})' \
+      "$cfg" > "$cfg.ct-tmp"
+    chmod 600 "$cfg.ct-tmp"; mv "$cfg.ct-tmp" "$cfg"
+  }
+  grant_trust
 
   # Stop the agent, with ct-autostart held off for the moment of the move.
   # A global, not a local: the EXIT trap reads it after this function returns.
@@ -304,9 +311,30 @@ ${block}# <<< ct-profile transfer"
     die "${d##*/}: its .envrc would not point Claude at $to and keep its other logins; it is put back as it was ($bak), and the conversations are copied to $to already"
   fi
 
-  (cd "$d" && CT_DETACH=1 "$(dirname "$(readlink -f "$0")")/ct" >/dev/null 2>&1) ||
-    die "${d##*/} transferred to $to, but ct could not start it"
-  echo "ct-profile: ${d##*/} transferred from $from_label to $to and started" >&2
+  # Start it, and see it past the trust dialog. If the dialog shows all the
+  # same, the entry was overwritten after it was written: write it again and
+  # start again; that ends only a Claude that has not begun. The dialog itself
+  # is never answered here: that is a person's call.
+  local try i screen started=0
+  for try in 1 2 3; do
+    grant_trust
+    (cd "$d" && CT_DETACH=1 "$(dirname "$(readlink -f "$0")")/ct" >/dev/null 2>&1) ||
+      die "${d##*/} transferred to $to, but ct could not start it"
+    started=0
+    for ((i = 0; i < ${CT_TRANSFER_TRUST_WAIT:-30}; i++)); do
+      screen=$(tmux capture-pane -p -t "=$sw:" 2>/dev/null) || screen=""
+      if grep -qE 'Do you trust|trust this folder' <<<"$screen"; then started=2; break; fi
+      if grep -qF -- "─ ${d##*/} ─" <<<"$screen" || grep -qF -- "─ ${sw#claude-} ─" <<<"$screen"; then started=1; break; fi
+      sleep 1
+    done
+    ((started == 2)) || break
+    ((try < 3)) && { tmux kill-session -t "=$sw" 2>/dev/null || true; sleep "${CT_TRANSFER_SETTLE:-2}"; }
+  done
+  if ((started == 2)); then
+    echo "ct-profile: ${d##*/} transferred from $from_label to $to and started, but it waits at the trust dialog: something keeps overwriting $cfg (tmux attach -t =$sw to answer it)" >&2
+  else
+    echo "ct-profile: ${d##*/} transferred from $from_label to $to and started" >&2
+  fi
 }
 
 # Both merge into what the target already holds: a plain copy keeps the

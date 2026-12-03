@@ -38,6 +38,12 @@ case "$1" in
   kill-session)
     # -t =name → drop it from the fixture, so a later has-session sees it gone
     name="${3#=}"
+    # a screen fixture <name>.next becomes its screen: what the next start shows
+    # (and <name>.next.next the one after)
+    if [ -f "${TMUX_STUB_SCREENS:-/nonexistent}/$name.next" ]; then
+      mv "$TMUX_STUB_SCREENS/$name.next" "$TMUX_STUB_SCREENS/$name"
+      [ -f "$TMUX_STUB_SCREENS/$name.next.next" ] && mv "$TMUX_STUB_SCREENS/$name.next.next" "$TMUX_STUB_SCREENS/$name.next"
+    fi
     if [ -f "${TMUX_STUB_SESSIONS:-/dev/null}" ]; then
       grep -vxF "$name" "$TMUX_STUB_SESSIONS" > "$TMUX_STUB_SESSIONS.tmp" || true
       mv "$TMUX_STUB_SESSIONS.tmp" "$TMUX_STUB_SESSIONS"

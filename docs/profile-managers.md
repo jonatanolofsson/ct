@@ -62,6 +62,9 @@ you move agents on your own only for a pair they have armed.
    key>/`) has a `bridge-session` row, which means it is on Remote Control. Its
    screen (`tmux capture-pane -p -t claude-<ws>:`) must not sit at a dialog.
    ct's wake message makes the agent carry on with the work already approved.
+   `ct-profile transfer` writes the folder's trust again and restarts an agent
+   that meets the trust dialog; if it says one still "waits at the trust
+   dialog", ask the person to answer it. Never answer a dialog yourself.
 8. **Tell the person after each move**, with PushNotification and a line in
    your conversation: what moved from where to where, and when the empty
    subscription resets. If an agent did not come up, or a transfer failed, say
