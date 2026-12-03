@@ -52,8 +52,10 @@ case "$1" in
   display-message) echo "${TMUX_STUB_SELF:-}"; exit 0 ;;
   list-sessions) cat "${TMUX_STUB_SESSIONS:-/dev/null}" 2>/dev/null; exit 0 ;;
   capture-pane)
-    # capture-pane -p -t =name:  → the fixture screen for that session
-    name="${4#=}"; name="${name%:}"
+    # capture-pane [...] -t =name:  → the fixture screen for that session
+    name=""; prev=""
+    for a in "$@"; do [ "$prev" = "-t" ] && name="$a"; prev="$a"; done
+    name="${name#=}"; name="${name%:}"
     f="${TMUX_STUB_SCREENS:-/nonexistent}/$name"
     if [ -f "$f" ]; then
       [ "$(cat "$f")" = "-" ] && exit 1

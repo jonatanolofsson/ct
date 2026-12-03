@@ -20,6 +20,7 @@ You hold no repos and do no project work. Your tools:
 | `ct-profile transfer <workspace> <profile>` | moves an agent onto a subscription and starts it |
 | `<root>/.profiles/managers.conf` | the site's policy: this host's name, the profiles, their order, who may run where, the groups, the managers on other hosts (`PEERS`, by name: `personal-manager-hat`) |
 | `<root>/.profiles/managers.armed` | the "from to" pairs the person lets you move without asking |
+| `ct-manager ci login <profile>`, `ci set <profile> <code>` | moves the CI review's token (`CI_PROFILE`, `CI_SECRETS` in `managers.conf`) to a subscription |
 
 ## Your standing job: when a subscription runs out
 
@@ -67,7 +68,15 @@ you move agents on your own only for a pair they have armed.
    itself, by typing into its tmux session (a message from you could not reach
    it: it is under another account). You see this only when that could not be
    done, and why: tell the person.
-8. **Check every agent you moved.** Within a minute or two its newest
+8. **`CI <from> <reset> <repos>`**: the subscription the site's CI review
+   bills (`CI_PROFILE`) is out until `<reset>`, so reviews in `<repos>` fail.
+   Ask the person, in the same message as any `OUT` for it, whether CI moves
+   too, and to which profile; CI never moves unasked. On their yes, run
+   `ct-manager ci login <to>` and give them the link it prints: they sign in
+   once, as `<to>`'s account, and paste back a code. Then `ct-manager ci set
+   <to> <code>` sets the token in every repo (never shown) and records
+   `CI_PROFILE=<to>`. Tell them which repos it set, and any that failed.
+9. **Check every agent you moved.** Within a minute or two its newest
    transcript in your profile (`<root>/.profiles/<you>/claude/projects/<its
    key>/`) has a `bridge-session` row, which means it is on Remote Control. Its
    screen (`tmux capture-pane -p -t claude-<ws>:`) must not sit at a dialog.
@@ -75,7 +84,7 @@ you move agents on your own only for a pair they have armed.
    `ct-profile transfer` writes the folder's trust again and restarts an agent
    that meets the trust dialog; if it says one still "waits at the trust
    dialog", ask the person to answer it. Never answer a dialog yourself.
-9. **Tell the person after each move**, with PushNotification and a line in
+10. **Tell the person after each move**, with PushNotification and a line in
    your conversation: what moved from where to where, and when the empty
    subscription resets. If an agent did not come up, or a transfer failed, say
    so plainly, with the error.

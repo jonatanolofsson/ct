@@ -252,7 +252,9 @@ conversations are copied as they are, without relinking.
 runs several subscriptions gives each a **profile manager**, an agent in `<profile>-manager-<host>` made by
 `ct-manager init <profile>` (`HOST` in `managers.conf` names the host; without it, `<profile>-manager`). It watches for a subscription that runs out and tells the person, or moves agents itself for a
 pair the person has armed. Its brief is `docs/profile-managers.md`; the site's policy (order, who may run where,
-groups that move together across hosts) is `<root>/.profiles/managers.conf`.
+groups that move together across hosts, which subscription the CI review bills) is
+`<root>/.profiles/managers.conf`. When that CI subscription runs out, the manager asks the person whether CI moves
+too; `ct-manager ci` moves the token into every repo with one sign-in.
 
 ### Check or set your workspace's profile — you can do this yourself
 Which profile is a question of **identity**: workspaces that work as the same accounts (one company, one person's
