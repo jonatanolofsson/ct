@@ -108,6 +108,7 @@ copy_conversations() { # workspace-dir profile org (empty: a plain copy)
   for f in "$from"/*.jsonl; do
     [[ -e $f ]] || continue
     id="$(basename "$f" .jsonl)"; new="$(new_id)"; n=$((n + 1))
+    relinked[$id]=$new
     own_copy "$f" "$to/$new.jsonl" "$id" "$new"
     # The conversation's own directory holds its subagents' transcripts, and
     # Claude Code reads them too: they name the parent's id and carry their
@@ -185,6 +186,52 @@ own_copy() { # src dst old-id new-id: one transcript, rewritten for the profile'
   touch -r "$1" "$2"   # ct resumes the newest transcript: keep their order
 }
 
+# Pinned sessions (ct CT_SESSION_ID + CT_NAME), one record each:
+# "claude <conversation id> <name> <dir>". ct-autostart revives them.
+pins="${CT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ct}/sessions"
+declare -A relinked=()   # conversation id -> its relinked copy's (copy_conversations)
+
+pins_in() { # workspace-dir -> the records of the pinned sessions in it
+  local f a sid nm dir
+  for f in "$pins"/*; do
+    [[ -f $f ]] || continue
+    read -r a sid nm dir < "$f" || true
+    if [[ $a == claude && -n $dir && ($dir == "$1" || $dir == "$1"/*) ]]; then echo "$f"; fi
+  done
+}
+
+# The Claude processes running in a workspace, from Claude Code's own record of
+# each (<config>/sessions/<pid>.json: its conversation, directory and tmux
+# pane, and whether it is idle), one per line, fields separated by 0x1f:
+# pid id dir pane name status. Such a
+# record outlives its process, and pids start over after a restart, so one
+# counts only while /proc shows that pid with the start time it recorded.
+running_in() { # config-dir workspace-dir
+  local f pid start sid dir pane nm st now
+  for f in "$1"/sessions/*.json; do
+    [[ -f $f ]] || continue
+    IFS=$'\x1f' read -r pid start sid dir pane nm st < <(jq -r '[.pid, .procStart, .sessionId, .cwd, (.tmux // ""), (.name // ""), (.status // "")]
+      | map(tostring) | join("\u001f")' "$f" 2>/dev/null) || continue
+    [[ $pid =~ ^[0-9]+$ && -n $sid && ($dir == "$2" || $dir == "$2"/*) ]] || continue
+    now="$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')"
+    [[ -n $now && $now == "$start" ]] || continue
+    printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "$pid" "$sid" "$dir" "$pane" "$nm" "$st"
+  done
+}
+
+busy() { tmux capture-pane -p -t "$1" 2>/dev/null | grep -q 'esc to interrupt'; }   # target: mid-turn?
+
+# A name for a fork ct did not know: the name Claude shows for it, unless that
+# is the workspace's own or taken, else <workspace>-fork-<id>.
+fork_name() { # claude-name id workspace-dir
+  local n b
+  n="$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '-')"; b="$(printf '%s' "$n" | tr -c 'A-Za-z0-9_-' '-')"
+  if [[ -z $n || $n == "${3##*/}" || -e $pins/$b || -d $root/$n ]] || tmux has-session -t "=claude-$b" 2>/dev/null; then
+    n="${3##*/}-fork-${2:0:8}"
+  fi
+  printf '%s' "$n"
+}
+
 # transfer: move a workspace's agent onto a profile's Claude, and only that. The
 # workspace may be on the machine's ~/.claude (no ct_profile= value in its
 # .envrc) or on another profile. Its conversations come along: to a profile with
@@ -197,8 +244,16 @@ own_copy() { # src dst old-id new-id: one transcript, rewritten for the profile'
 # (ct-manager, docs/profile-managers.md). It is for one person's own accounts:
 # relinking hands a conversation's whole history to the target account.
 #
-# Exit 0 transferred (or already there), 3 the agent is mid-turn (try again when
-# it is idle), 2 refused. One transfer at a time per root: a lock in .profiles/.
+# The workspace's other conversations move with it: its pinned sessions, and
+# forks started without ct (a second `claude` in the workspace or one of its
+# worktrees, found running in Claude Code's own process records). Each is
+# stopped, copied (relinked: its record follows the new id) and started again
+# on the profile as a pinned session, so ct-autostart keeps it alive; left
+# behind, a fork goes on writing to the old profile while its copy runs nowhere.
+#
+# Exit 0 transferred (or already there), 3 the agent or one of its forks is
+# mid-turn (try again when it is idle), 2 refused. One transfer at a time per
+# root: a lock in .profiles/.
 transfer() { # workspace profile
   local ws="${1:-}" to="${2:-}" d from before line name block="" note tp k cfg src sw org="" from_label bak want who_from who_to
   [[ $# -eq 2 ]] || die "usage: ct-profile transfer <workspace> <profile>"
@@ -232,9 +287,38 @@ transfer() { # workspace profile
     die "$to is not signed in (CLAUDE_CONFIG_DIR=$root/.profiles/$to/claude claude auth login)"
   fi
   sw="claude-$(ws_key "$d")"
-  if tmux has-session -t "=$sw" 2>/dev/null && tmux capture-pane -p -t "$sw:" 2>/dev/null | grep -q 'esc to interrupt'; then
+  if tmux has-session -t "=$sw" 2>/dev/null && busy "$sw:"; then
     echo "ct-profile: ${d##*/} is mid-turn; transfer it when it is idle" >&2; exit 3
   fi
+  local f a sid pname dir pid pane nm st x
+  local -a wpins=() forks=() left=() dirs=("$d")
+  local -A pinned_ids=()
+  mapfile -t wpins < <(pins_in "$d")
+  for f in "${wpins[@]}"; do
+    read -r a sid pname dir < "$f" || true
+    pinned_ids[$sid]=1; dirs+=("$dir")
+    if busy "=claude-$(ws_key "$pname"):"; then
+      echo "ct-profile: $pname (pinned, in ${d##*/}) is mid-turn; transfer ${d##*/} when it is idle" >&2; exit 3
+    fi
+  done
+  while IFS=$'\x1f' read -r pid sid dir pane nm st; do
+    [[ ${pane%%:*} == "$sw" || -n ${pinned_ids[$sid]:-} ]] && continue
+    # One started by hand in a terminal, outside tmux, is the person's: it is
+    # left running where it is, and the transfer says so.
+    if [[ -z $pane ]]; then
+      left+=("$pid"$'\x1f'"$sid"$'\x1f'"$dir"$'\x1f'"$pane"$'\x1f'"$nm"); dirs+=("$dir"); continue
+    fi
+    # Claude Code's record also says whether it is idle (else busy, waiting on
+    # a question, or in a shell), which its screen may not show yet.
+    if [[ -n $st && $st != idle ]] || busy "$pane"; then
+      echo "ct-profile: a fork of ${d##*/} (conversation $sid, in $dir) is mid-turn; transfer it when it is idle" >&2; exit 3
+    fi
+    forks+=("$pid"$'\x1f'"$sid"$'\x1f'"$dir"$'\x1f'"$pane"$'\x1f'"$nm"); dirs+=("$dir")
+  done < <(running_in "$from_cfg" "$d")
+  # Every directory Claude ran in under the workspace holds conversations of its
+  # own (Claude keys them on the directory): the root, worktrees, pins, forks.
+  [[ -f $src ]] && mapfile -t -O "${#dirs[@]}" dirs < <(jq -r --arg d "$d/" '.projects // {} | keys[] | select(startswith($d))' "$src" 2>/dev/null)
+  mapfile -t dirs < <(printf '%s\n' "${dirs[@]}" | awk 'NF && !seen[$0]++')
 
   # The login variables: the usual ones, and every one the .envrc exports.
   local -a vars
@@ -254,13 +338,13 @@ transfer() { # workspace profile
   # entry written in between.
   cfg="$root/.profiles/$to/claude/.claude.json"
   [[ -f $src ]] || src=/dev/null
-  grant_trust() {
+  grant_trust() {   # every directory of the workspace that Claude runs in
     [[ -f $cfg ]] || echo '{}' > "$cfg"
-    jq --slurpfile s <(cat "$src" 2>/dev/null || echo '{}') --arg k "$d" '
+    jq --slurpfile s <(cat "$src" 2>/dev/null || echo '{}') '
       .hasCompletedOnboarding = true
-      | .projects[$k] = ((.projects[$k] // {}) + (($s[0] // {}).projects[$k] // {})
-                         + {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true})' \
-      "$cfg" > "$cfg.ct-tmp"
+      | reduce $ARGS.positional[] as $k (.; .projects[$k] = ((.projects[$k] // {}) + (($s[0] // {}).projects[$k] // {})
+                         + {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}))' \
+      "$cfg" --args "${dirs[@]}" > "$cfg.ct-tmp"
     chmod 600 "$cfg.ct-tmp"; mv "$cfg.ct-tmp" "$cfg"
   }
   grant_trust
@@ -273,14 +357,32 @@ transfer() { # workspace profile
   if [[ ! -e $HOME/.ct-noautostart ]]; then touch "$HOME/.ct-noautostart"; transfer_paused=1; fi
   trap 'if ((transfer_paused)); then rm -f "$HOME/.ct-noautostart"; fi' EXIT
   tmux kill-session -t "=$sw" 2>/dev/null || true
+  for f in "${wpins[@]}"; do
+    read -r a sid pname dir < "$f" || true; tmux kill-session -t "=claude-$(ws_key "$pname")" 2>/dev/null || true
+  done
+  for x in "${forks[@]}"; do
+    IFS=$'\x1f' read -r pid sid dir pane nm <<<"$x"
+    if [[ -n $pane ]]; then tmux kill-pane -t "$pane" 2>/dev/null || true; fi
+    kill -TERM "$pid" 2>/dev/null || true
+  done
   sleep "${CT_TRANSFER_SETTLE:-2}"
 
   # A copy left from an earlier stay in the target would sit beside the new one
   # (a relinked copy gets new ids), and ct would resume whichever is newest: set
   # it aside, dated.
-  k="$(key "$d")"; tp="$root/.profiles/$to/claude/projects/$k"
-  if has_transcripts "$tp"; then mv "$tp" "$tp.superseded-$(date -u +%Y%m%dT%H%M%S)"; fi
-  copy_conversations "$d" "$to" "$org"
+  for x in "${dirs[@]}"; do
+    k="$(key "$x")"; tp="$root/.profiles/$to/claude/projects/$k"
+    [[ $x == "$d" ]] || has_transcripts "$from_cfg/projects/$k" || continue
+    if has_transcripts "$tp"; then mv "$tp" "$tp.superseded-$(date -u +%Y%m%dT%H%M%S)"; fi
+    copy_conversations "$x" "$to" "$org"
+  done
+  # A pinned session's record follows its conversation to the new id.
+  for f in "$pins"/*; do
+    [[ -f $f ]] || continue
+    read -r a sid pname dir < "$f" || true
+    [[ -n $sid && -n ${relinked[$sid]:-} ]] || continue
+    printf 'claude %s %s %s\n' "${relinked[$sid]}" "$pname" "$dir" > "$f"
+  done
 
   mkdir -p "$root/.profiles/.transfer-backups"
   bak="$root/.profiles/.transfer-backups/${d##*/}.envrc.$(date -u +%Y%m%dT%H%M%S)"
@@ -335,6 +437,37 @@ ${block}# <<< ct-profile transfer"
   else
     echo "ct-profile: ${d##*/} transferred from $from_label to $to and started" >&2
   fi
+  # Its pinned sessions and forks start in their own directories: their trust
+  # again too, for the same reason as the agent's.
+  grant_trust
+  for f in "${wpins[@]}"; do
+    read -r a sid pname dir < "$f" || true
+    start_pin "$sid" "$pname" "$dir" "$to" && echo "ct-profile: $pname (pinned) moved with it and started" >&2
+  done
+  for x in "${forks[@]}"; do
+    IFS=$'\x1f' read -r pid sid dir pane nm <<<"$x"
+    pname="$(fork_name "$nm" "$sid" "$d")"
+    start_pin "${relinked[$sid]:-$sid}" "$pname" "$dir" "$to" &&
+      echo "ct-profile: $pname: a fork of ${d##*/} that ct did not know (conversation $sid, in $dir); moved with it and pinned, so ct-autostart keeps it running" >&2
+  done
+  for x in "${left[@]}"; do
+    IFS=$'\x1f' read -r pid sid dir pane nm <<<"$x"
+    echo "ct-profile: note: a claude started by hand in a terminal (pid $pid, conversation $sid, in $dir) is left running on $from_label, as it was; $to holds a copy of its conversation up to now${relinked[$sid]:+ (as ${relinked[$sid]})}, and what it does from here stays on $from_label" >&2
+  done
+  return 0
+}
+
+# Start one pinned session on the profile, through ct, which also writes its
+# record. A record whose conversation the profile does not hold is stale (a
+# conversation relinked before ct moved records along): say so, and how to drop it.
+start_pin() { # id name dir profile
+  if [[ ! -e $root/.profiles/$4/claude/projects/$(key "$3")/$1.jsonl ]]; then
+    echo "ct-profile: $2 (pinned) names conversation $1, which $4 does not hold, nor did the profile it came from; not started (CT_SESSION_ID=$1 CT_NAME=$2 CT_AGENT_FORGET=1 ct forgets it)" >&2
+    return 1
+  fi
+  (cd "$3" && CT_SESSION_ID="$1" CT_NAME="$2" CT_DETACH=1 "$(dirname "$(readlink -f "$0")")/ct" >/dev/null 2>&1) && return 0
+  echo "ct-profile: $2 (pinned) moved to $4, but ct could not start it (from $3: CT_SESSION_ID=$1 CT_NAME=$2 ct)" >&2
+  return 1
 }
 
 # Both merge into what the target already holds: a plain copy keeps the

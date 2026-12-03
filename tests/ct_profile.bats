@@ -534,3 +534,123 @@ trust_dialog() { printf ' Quick safety check: Is this a project you created or o
   [[ $output == *"waits at the trust dialog"* ]]
   ! grep -q 'send-keys' "$TMUX_STUB_LOG"
 }
+
+# --- a workspace's forks and pinned sessions move with it ---
+
+pin_record() { # name id dir: a pinned session's record, as ct CT_SESSION_ID writes it
+  mkdir -p "$HOME/.local/share/ct/sessions"
+  printf 'claude %s %s %s\n' "$2" "$1" "$3" > "$HOME/.local/share/ct/sessions/$1"
+}
+proc_record() { # config pid id dir pane name [start [status]]: Claude Code's record of a running process
+  local start="${7:-$(sed 's/^.*) //' "/proc/$2/stat" | awk '{print $20}')}"
+  mkdir -p "$1/sessions"
+  jq -n --argjson pid "$2" --arg s "$start" --arg id "$3" --arg d "$4" --arg t "$5" --arg n "$6" --arg st "${8:-idle}" \
+    '{pid:$pid, procStart:$s, sessionId:$id, cwd:$d, tmux:$t, name:$n, status:$st}' > "$1/sessions/$2.json"
+}
+FORK=33333333-3333-3333-3333-333333333333
+
+@test "transfer moves a pinned session in a worktree: stopped, copied, its record on the new id, started on the profile" {
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  ws_in_profile work old >/dev/null
+  wt="$HOME/dev/work/repo/.claude/worktrees/x"; mkdir -p "$wt"
+  wk="$(printf '%s' "$wt" | tr -c 'A-Za-z0-9' '-')"
+  linked_transcript "$P/old/claude/projects/$wk" "$FORK"
+  pin_record work-x "$FORK" "$wt"
+  printf 'claude-work\nclaude-work-x\n' >> "$TMUX_STUB_SESSIONS"
+  run "$REPO/bin/ct-profile" transfer work new
+  [ "$status" -eq 0 ]
+  [[ $output == *"work-x (pinned) moved with it and started"* ]]
+  grep -q 'kill-session -t =claude-work-x' "$TMUX_STUB_LOG"
+  read -r a sid name dir < "$HOME/.local/share/ct/sessions/work-x"
+  [ "$sid" != "$FORK" ] && [ "$name" = work-x ] && [ "$dir" = "$wt" ]
+  [ -f "$P/new/claude/projects/$wk/$sid.jsonl" ]
+  jq -e '.projects["'"$wt"'"].hasTrustDialogAccepted' "$P/new/claude/.claude.json"
+  [ "$(grep -c 'new-session -d -s claude-work-x' "$TMUX_STUB_LOG")" = 1 ]
+}
+
+@test "transfer stops a running fork ct did not know, moves it, and pins it under its Claude name" {
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  key="$(ws_in_profile work old)"
+  linked_transcript "$P/old/claude/projects/$key" "$FORK"
+  sleep 300 & pid=$!
+  proc_record "$P/old/claude" "$pid" "$FORK" "$HOME/dev/work" "mine:@4.%4" "work-review"
+  echo claude-work >> "$TMUX_STUB_SESSIONS"
+  run "$REPO/bin/ct-profile" transfer work new
+  [ "$status" -eq 0 ]
+  [[ $output == *"work-review: a fork of work that ct did not know"* ]]
+  grep -q 'kill-pane -t mine:@4.%4' "$TMUX_STUB_LOG"
+  ! kill -0 "$pid" 2>/dev/null
+  read -r a sid name dir < "$HOME/.local/share/ct/sessions/work-review"
+  [ "$sid" != "$FORK" ] && [ "$dir" = "$HOME/dev/work" ]
+  [ -f "$P/new/claude/projects/$key/$sid.jsonl" ]
+  grep -q 'new-session -d -s claude-work-review' "$TMUX_STUB_LOG"
+}
+
+@test "a process record whose pid now belongs to another process is not a fork" {
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  ws_in_profile work old >/dev/null
+  sleep 300 & pid=$!
+  proc_record "$P/old/claude" "$pid" "$FORK" "$HOME/dev/work" "" "" 1
+  echo claude-work >> "$TMUX_STUB_SESSIONS"
+  run "$REPO/bin/ct-profile" transfer work new
+  [ "$status" -eq 0 ]
+  kill -0 "$pid"; kill "$pid"
+  [ ! -d "$HOME/.local/share/ct/sessions" ] || [ -z "$(ls "$HOME/.local/share/ct/sessions")" ]
+}
+
+@test "transfer leaves the workspace alone while one of its forks is mid-turn" {
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  ws_in_profile work old >/dev/null
+  sleep 300 & pid=$!
+  proc_record "$P/old/claude" "$pid" "$FORK" "$HOME/dev/work" "mine:@4.%4" ""
+  export TMUX_STUB_SCREENS="$BATS_TEST_TMPDIR/screens"; mkdir -p "$TMUX_STUB_SCREENS"
+  printf '✻ Working… (3s · esc to interrupt)\n' > "$TMUX_STUB_SCREENS/mine:@4.%4"
+  run "$REPO/bin/ct-profile" transfer work new
+  kill "$pid"
+  [ "$status" -eq 3 ]
+  [[ $output == *"fork of work"*"mid-turn"* ]]
+  grep -qx 'ct_profile=old' "$HOME/dev/work/.envrc"
+}
+
+@test "a pinned record naming a conversation no profile holds is reported, not started" {
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  ws_in_profile work old >/dev/null
+  pin_record work-gone "$FORK" "$HOME/dev/work"
+  run "$REPO/bin/ct-profile" transfer work new
+  [ "$status" -eq 0 ]
+  [[ $output == *"work-gone (pinned) names conversation $FORK, which new does not hold"* ]]
+  ! grep -q 'new-session -d -s claude-work-gone' "$TMUX_STUB_LOG"
+}
+
+@test "a fork started by hand in a terminal is left running, and the transfer says so" {
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  key="$(ws_in_profile work old)"
+  linked_transcript "$P/old/claude/projects/$key" "$FORK"
+  sleep 300 & pid=$!
+  proc_record "$P/old/claude" "$pid" "$FORK" "$HOME/dev/work" "" "work-82" "" waiting
+  echo claude-work >> "$TMUX_STUB_SESSIONS"
+  run "$REPO/bin/ct-profile" transfer work new
+  kill -0 "$pid"; kill "$pid"
+  [ "$status" -eq 0 ]
+  [[ $output == *"started by hand in a terminal (pid $pid, conversation $FORK"*"is left running on old"* ]]
+  [ ! -e "$HOME/.local/share/ct/sessions/work-82" ]
+  ! grep -q 'new-session -d -s claude-work-82' "$TMUX_STUB_LOG"
+}
+
+@test "a fork in tmux whose record says it waits on a question holds the transfer off" {
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  ws_in_profile work old >/dev/null
+  sleep 300 & pid=$!
+  proc_record "$P/old/claude" "$pid" "$FORK" "$HOME/dev/work" "mine:@4.%4" "" "" waiting
+  run "$REPO/bin/ct-profile" transfer work new
+  kill "$pid"
+  [ "$status" -eq 3 ]
+  grep -qx 'ct_profile=old' "$HOME/dev/work/.envrc"
+}

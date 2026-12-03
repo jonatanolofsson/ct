@@ -433,6 +433,31 @@ mkpin() { # name session-id dir
   ! grep -q new-session "$TMUX_STUB_LOG"
 }
 
+@test "a pinned session whose conversation is in no profile is a WARNING that says so, and is not started" {
+  touch "$HOME/.ct-autostart"
+  mkpin forky fork-1234 "$HOME/dev/agent-one/wt"; rm -f "$HOME/.claude/projects/"*wt/fork-1234.jsonl
+  mkrecord agent-one ''; mkrecord agent-two ''
+  run env CT_AUTOSTART_NO_WARMUP=1 "$REPO/bin/ct-autostart"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"forky (pinned): WARNING — its conversation fork-1234 is in no profile"*"CT_AGENT_FORGET=1"* ]]
+  ! grep -q new-session "$TMUX_STUB_LOG"
+}
+
+@test "a pinned session in a worktree runs on its workspace's profile, and one found on another profile is named" {
+  touch "$HOME/.ct-autostart"
+  mkrecord agent-one ''; mkrecord agent-two ''
+  mkdir -p "$HOME/dev/agent-one/wt"; printf 'ct_profile=acme\n' > "$HOME/dev/agent-one/.envrc"
+  k="$(printf '%s' "$HOME/dev/agent-one/wt" | tr -c 'A-Za-z0-9' '-')"
+  mkdir -p "$HOME/.local/share/ct/sessions" "$HOME/dev/.profiles/acme/claude/projects/$k" "$HOME/dev/.profiles/other/claude/projects/$k"
+  printf 'claude fork-1234 forky %s\n' "$HOME/dev/agent-one/wt" > "$HOME/.local/share/ct/sessions/forky"
+  echo '{}' > "$HOME/dev/.profiles/other/claude/projects/$k/fork-1234.jsonl"
+  run env CT_AUTOSTART_NO_WARMUP=1 "$REPO/bin/ct-autostart"
+  [[ "$output" == *"forky (pinned): WARNING — its conversation fork-1234 is in profile other"* ]]
+  mv "$HOME/dev/.profiles/other/claude/projects/$k/fork-1234.jsonl" "$HOME/dev/.profiles/acme/claude/projects/$k/"
+  run env CT_AUTOSTART_NO_WARMUP=1 "$REPO/bin/ct-autostart"
+  [[ "$output" == *"forky (pinned): started"* ]]
+}
+
 @test "a pinned claude session alone still gets the warm-up" {
   touch "$HOME/.ct-autostart"
   mkpin forky fork-1234 "$HOME/dev/agent-one/wt"

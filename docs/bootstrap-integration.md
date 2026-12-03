@@ -136,8 +136,10 @@ A workspace IS an agent; to retire one, remove its directory.
 
 A conversation pinned with `CT_SESSION_ID` + `CT_NAME` is revived too. It is recorded in
 `~/.local/share/ct/sessions/<name>` as `claude <session-id> <name> <dir>`, and started with
-`CT_SESSION_ID=<id> CT_NAME=<name> ct` from that directory. If the directory is gone, the pass logs a
-`WARNING` and does not count it as a failure.
+`CT_SESSION_ID=<id> CT_NAME=<name> ct` from that directory, on the Claude of the workspace that holds the
+directory. If the directory is gone, or that Claude does not hold the conversation (a record left on an id that a
+transfer relinked; the log says if another profile holds it), the pass logs a `WARNING` and does not count it as
+a failure.
 
 **The wake message.** Every agent a pass *resumes* gets a first message saying what happened, and what
 to check and do. Claude gets it as its initial prompt, OpenCode as `--prompt`.

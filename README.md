@@ -107,7 +107,9 @@ A profile also carries a Claude Code identity: the `.envrc` points `CLAUDE_CONFI
 conversations, and ct resumes from there. `ct-profile new <name> [subscription|gateway]` sets one up, and
 `ct-profile transfer <workspace> <profile>` moves a workspace's agent onto it: stops it, brings its conversations
 along (relinked to a subscription profile's own account, so Remote Control shows their history there), points the
-workspace at the profile with every other login pinned where it was, and starts it again. A gateway profile runs
+workspace at the profile with every other login pinned where it was, and starts it again, with its forks: its
+pinned sessions and any `claude` running in tmux in the workspace that ct did not start, which it pins on the way.
+One started by hand in a terminal is left running, and named. A gateway profile runs
 Claude through the site's gateway, and has no Remote Control: Claude Code offers that only through
 `api.anthropic.com`.
 

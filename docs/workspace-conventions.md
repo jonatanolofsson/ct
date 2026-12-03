@@ -211,6 +211,14 @@ workspace's `.envrc` at the profile, and starts the agent again. The workspace m
 stays where it was, pinned in a marked block, and the old `.envrc` is kept in `.profiles/.transfer-backups/`. The
 conversations stay where they were too, until the person is sure.
 
+**A workspace's forks move with it.** Its pinned sessions (`CT_SESSION_ID` + `CT_NAME`), and every `claude` running
+in tmux in the workspace or one of its worktrees that ct did not start (found in Claude Code's own record of its
+processes), are stopped with the agent, copied with their conversations, and started again on the profile. A fork
+ct did not know is pinned on the way, under the name Claude shows for it, so `ct-autostart` keeps it running from
+then on. A pinned record follows its conversation to the new id a relink gives it. If any of them is mid-turn, or
+waiting on a question, the transfer waits for it like for the agent. A `claude` started by hand in a terminal,
+outside tmux, is the person's: it is left running on the old profile, and the transfer names it.
+
 **Remote Control belongs to a claude.ai account.** A conversation records the account it ran under, and when it
 resumes under another one Claude Code takes that as "this conversation names another sign-in": the remote session
 opens without its history or its name, on every later start too, and `/rename` does not reach it. Four kinds of
