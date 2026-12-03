@@ -115,8 +115,10 @@ Claude through the site's gateway, and has no Remote Control: Claude Code offers
 
 Several subscriptions: a profile manager transfers agents onto another one when theirs runs out of usage. `ct-manager init <profile>` makes that profile's
 manager (`<profile>-manager-<host>`, the host from `HOST` in `managers.conf`), an agent that watches for a subscription running out (`ct-manager watch`, `ct-manager status`) and moves
-agents on the person's word, or by itself for pairs they armed. Policy: `<root>/.profiles/managers.conf`; the
-manager's brief: `docs/profile-managers.md`.
+agents on the person's word, or by itself for pairs they armed. When the subscription a CI review bills runs out
+(`CI_PROFILE`), it asks whether CI moves too, and `ct-manager ci login`/`ci set` move its token into every repo
+(`CI_SECRETS`) with one sign-in. Policy: `<root>/.profiles/managers.conf`; the manager's brief:
+`docs/profile-managers.md`.
 
 ### One OpenCode server, one terminal per workspace
 
