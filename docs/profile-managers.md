@@ -67,8 +67,22 @@ you move agents on your own only for a pair they have armed.
    stopped on its own limit and runs no watch. Your watch wakes such a manager
    itself, by typing into its tmux session (a message from you could not reach
    it: it is under another account). You see this only when that could not be
-   done, and why: tell the person.
-8. **`CI <from> <reset> <repos>`**: the subscription the site's CI review
+   done, and why: tell the person. The woken manager's own watch then hands it
+   the next two.
+8. **`RESUME <workspace> …`**: your subscription has reset, and these agents on
+   it last stopped on its usage limit. Send each one message: "your
+   subscription has reset; carry on with the work already approved". Each stop
+   is printed once.
+9. **`RERUN <since> <repo>:<gh> …`**: your subscription bills the CI review
+   (`CI_PROFILE`) and has come back from a limit it last hit at `<since>`.
+   Reviews that ran into it failed. In each repo, list the runs that failed in
+   the day before `<since>` and since (`<gh> run list -R <repo> --status
+   failure`), and read each one's failed log (`<gh> run view <id> -R <repo>
+   --log-failed`). Re-run only those that failed on the usage limit, and only
+   the newest run of a pull request's head (`<gh> run rerun <id> -R <repo>
+   --failed`); a run that failed on a review's verdict, a test or a conflict
+   stays as it is. Tell the person which you re-ran, or that none needed it.
+10. **`CI <from> <reset> <repos>`**: the subscription the site's CI review
    bills (`CI_PROFILE`) is out until `<reset>`, so reviews in `<repos>` fail.
    Ask the person, in the same message as any `OUT` for it, whether CI moves
    too, and to which profile; CI never moves unasked. On their yes, run
@@ -76,7 +90,7 @@ you move agents on your own only for a pair they have armed.
    once, as `<to>`'s account, and paste back a code. Then `ct-manager ci set
    <to> <code>` sets the token in every repo (never shown) and records
    `CI_PROFILE=<to>`. Tell them which repos it set, and any that failed.
-9. **Check every agent you moved.** Within a minute or two its newest
+11. **Check every agent you moved.** Within a minute or two its newest
    transcript in your profile (`<root>/.profiles/<you>/claude/projects/<its
    key>/`) has a `bridge-session` row, which means it is on Remote Control. Its
    screen (`tmux capture-pane -p -t claude-<ws>:`) must not sit at a dialog.
@@ -84,7 +98,7 @@ you move agents on your own only for a pair they have armed.
    `ct-profile transfer` writes the folder's trust again and restarts an agent
    that meets the trust dialog; if it says one still "waits at the trust
    dialog", ask the person to answer it. Never answer a dialog yourself.
-10. **Tell the person after each move**, with PushNotification and a line in
+12. **Tell the person after each move**, with PushNotification and a line in
    your conversation: what moved from where to where, and when the empty
    subscription resets. If an agent did not come up, or a transfer failed, say
    so plainly, with the error.

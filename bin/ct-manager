@@ -149,13 +149,14 @@ status() { # one line per profile: name state reset hit workspaces (tab-separate
   done
 }
 
-last_is_limit() { # workspace profile: did its agent last stop on a usage limit?
+limit_stop() { # workspace profile: when its agent last stopped on a usage limit, if it did
   local f
   # shellcheck disable=SC2012  # newest by mtime; the names are session uuids
   f=$(ls -t "$root/.profiles/$2/claude/projects/$(key "$root/$1")/"*.jsonl 2>/dev/null | head -1)
-  [[ -n $f ]] && tail -n 200 "$f" | jq -r 'select(.type=="assistant") | "\(.message.model)\t\(.message.content[0].text // "")"' 2>/dev/null |
-    tail -1 | grep -q "^<synthetic>	.*hit your .*limit"
+  [[ -n $f ]] && tail -n 200 "$f" | jq -r 'select(.type=="assistant") | "\(.timestamp)\t\(.message.model)\t\(.message.content[0].text // "" | gsub("\t";" "))"' 2>/dev/null |
+    tail -1 | awk -F'\t' '$2 == "<synthetic>" && $3 ~ /hit your .*limit/ { print $1; f = 1 } END { exit !f }'
 }
+last_is_limit() { limit_stop "$@" >/dev/null; }
 
 # Remote Control, which carries messages between agents, lists one claude.ai
 # account's sessions only: a manager reaches the managers under its own
@@ -209,6 +210,10 @@ wake() { # manager workspace -> 0 woken or not running; 1 and why, when it could
 #   WAKE <manager> <why>                its profile reset, but it last stopped on
 #                                       the limit, and watch could not wake it
 #                                       itself (why): tell the person
+#   RESUME <workspace> ...              my profile reset, and these agents of mine
+#                                       last stopped on its limit: wake them
+#   RERUN <since> <repo>:<gh> ...       I am CI_PROFILE and back from a limit last
+#                                       hit at <since>: re-run the CI runs it failed
 #   NOTIFY <group> <me> <manager> ...   <group> moved to me on this host: tell
 #                                       those managers on other hosts, which
 #                                       share my account
@@ -280,6 +285,23 @@ watch() {
         else mark="$state_dir/ci.$CI_PROFILE.$(date -u -d "${ht[$CI_PROFILE]}" +%F)"; fi
         if [[ $first == "$me" && ! -e $mark ]]; then
           out+=("CI $CI_PROFILE ${rs[$CI_PROFILE]} $(ci_repos)"); touch "$mark"
+        fi
+      fi
+      # my own agents that stopped on my limit, now that it has reset: once a stop
+      local -a stopped=(); local t lim
+      for ws in ${wss[$me]}; do
+        [[ $ws == *-manager || $ws == *-manager-* ]] && continue   # managers get WAKE
+        t=$(limit_stop "$ws" "$me") || continue
+        [[ -e $state_dir/resume.$ws.$t ]] && continue
+        stopped+=("$ws"); touch "$state_dir/resume.$ws.$t"
+      done
+      ((${#stopped[@]})) && out+=("RESUME ${stopped[*]}")
+      # I bill the CI review and have just come back: its runs that hit the
+      # limit are to run again, once per outage (its newest hit), within a week
+      if [[ $CI_PROFILE == "$me" ]] && ((${#CI_SECRETS[@]})); then
+        IFS=$'\t' read -r _ lim _ < <(scan "$me")
+        if [[ $lim != - && ! -e $state_dir/rerun.$me.$lim ]] && ((now - $(date -u -d "$lim" +%s) < 7 * 86400)); then
+          out+=("RERUN $lim ${CI_SECRETS[*]}"); touch "$state_dir/rerun.$me.$lim"
         fi
       fi
       # a group apart on this host: the first manager in MANAGED says so, daily
