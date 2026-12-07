@@ -168,19 +168,41 @@ notify() {
   echo "$m tells $n (its watch prints NOTIFY $g $p)"
 }
 
+# A manager that stopped on its own limit runs no watch, so nothing tells it
+# when its subscription resets. Another manager's message cannot reach it
+# (Remote Control: one account's sessions), so watch types the message into
+# its tmux session instead, as a person at its keyboard would. Only into
+# Claude's prompt box, whose top border carries the session's name: a menu or
+# a dialog would take the keystrokes as a choice. Not running: ct-autostart
+# starts it, and ct tells it it was restarted.
+wake() { # manager workspace -> 0 woken or not running; 1 and why, when it could not type
+  local s screen msg
+  s="claude-$(printf '%s' "$1" | tr -c 'A-Za-z0-9_-' '-')"
+  tmux has-session -t "=$s" 2>/dev/null || return 0
+  screen="$(tmux capture-pane -p -t "=$s:" 2>/dev/null)" || screen=""
+  if grep -q 'esc to interrupt' <<<"$screen"; then return 0; fi   # working: it is awake
+  if ! grep -qF -- "─ $1 ─" <<<"$screen"; then
+    echo "its session $s shows no prompt to type into (a menu or a dialog?): tmux attach -t =$s"
+    return 1
+  fi
+  msg="ct-manager: your subscription has reset. Start your watch again (ct-manager watch, in the background), and wake the agents and CI that stopped on it."
+  tmux send-keys -t "=$s:" -l -- "$msg" && tmux send-keys -t "=$s:" Enter
+}
+
 # watch: print work for <me>'s manager and exit; nothing to do, check again.
 #   TAKE <workspace> <from> [<group>]   armed "<from> <me>": switch it to me now
 #   OUT <from> <reset> <workspaces>     nothing armed (or it resets soon): tell the
 #                                       person, once per outage, by the first
 #                                       manager that could take them
 #   SPLIT <group> <ws>=<profile> ...    a group's workspaces here are apart
-#   WAKE <manager>                      its profile reset, but it last stopped on
-#                                       the limit: message it to watch again
+#   WAKE <manager> <why>                its profile reset, but it last stopped on
+#                                       the limit, and watch could not wake it
+#                                       itself (why): tell the person
 #   NOTIFY <group> <me> <manager> ...   <group> moved to me on this host: tell
 #                                       those managers on other hosts, which
 #                                       share my account
 watch() {
-  local me="${1:-}" p q ws g now left age first rank mine mark day f
+  local me="${1:-}" p q ws g now left age first rank mine mark day f why
   [[ -n $me ]] || me="$(basename "$(dirname "${CLAUDE_CONFIG_DIR:-}")")"
   [[ " ${MANAGED[*]} " == *" $me "* ]] || die "'$me' is not a managed profile (MANAGED in $conf)"
   mkdir -p "$state_dir"
@@ -232,7 +254,8 @@ watch() {
             fi
           fi
         elif [[ $p != "$me" && -d $root/$(mgr_ws "$p") && ! -e $state_dir/wake.$p.$day ]] && last_is_limit "$(mgr_ws "$p")" "$p"; then
-          out+=("WAKE $(mgr_ws "$p")"); touch "$state_dir/wake.$p.$day"
+          touch "$state_dir/wake.$p.$day"
+          if ! why="$(wake "$(mgr_ws "$p")")"; then out+=("WAKE $(mgr_ws "$p") $why"); fi
         fi
       done
       # a group apart on this host: the first manager in MANAGED says so, daily

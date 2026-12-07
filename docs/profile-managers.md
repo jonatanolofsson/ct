@@ -62,9 +62,11 @@ you move agents on your own only for a pair they have armed.
 6. **`SPLIT <group> <ws>=<profile> …`**: a group's members on this host run on
    different subscriptions. Tell the person, with the move that would bring
    them together, and wait for their word.
-7. **`WAKE <manager>`**: that manager's subscription has reset, but it stopped
-   on its own limit and has no watch running. Send it one message: "your
-   subscription has reset; start your watch again".
+7. **`WAKE <manager> <why>`**: that manager's subscription has reset, but it
+   stopped on its own limit and runs no watch. Your watch wakes such a manager
+   itself, by typing into its tmux session (a message from you could not reach
+   it: it is under another account). You see this only when that could not be
+   done, and why: tell the person.
 8. **Check every agent you moved.** Within a minute or two its newest
    transcript in your profile (`<root>/.profiles/<you>/claude/projects/<its
    key>/`) has a `bridge-session` row, which means it is on Remote Control. Its
