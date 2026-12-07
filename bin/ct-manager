@@ -185,7 +185,7 @@ wake() { # manager workspace -> 0 woken or not running; 1 and why, when it could
     echo "its session $s shows no prompt to type into (a menu or a dialog?): tmux attach -t =$s"
     return 1
   fi
-  msg="ct-manager: your subscription has reset. Start your watch again (ct-manager watch, in the background) and run ct-manager status once."
+  msg="ct-manager: your subscription has reset. Start your watch again (ct-manager watch, in the background), and wake the agents and CI that stopped on it."
   tmux send-keys -t "=$s:" -l -- "$msg" && tmux send-keys -t "=$s:" Enter
 }
 
