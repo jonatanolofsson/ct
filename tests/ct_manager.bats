@@ -115,11 +115,25 @@ watch_as() { run timeout 5 "$REPO/bin/ct-manager" watch "$1"; }
   [ "$status" -eq 124 ]
 }
 
-@test "watch: a manager that stopped on its own limit is woken once its profile resets" {
+@test "watch: a manager that stopped on its own limit is woken through its session once its profile resets" {
   ws a-manager a
   said a a-manager '-5 hours' "You've hit your 5-hour limit · resets $(date -u -d '-30 min' '+%-I:%M%P') (UTC)"
+  echo claude-a-manager >> "$TMUX_STUB_SESSIONS"
   watch_as b
-  [ "$output" = "WAKE a-manager" ]
+  [ "$status" -eq 124 ]
+  [ "$(grep -c 'send-keys -t =claude-a-manager: -l -- ct-manager: your subscription has reset' "$TMUX_STUB_LOG")" = 1 ]
+  grep -q 'send-keys -t =claude-a-manager: Enter' "$TMUX_STUB_LOG"
+}
+
+@test "watch: a manager at a menu is not typed into; WAKE says why, once" {
+  ws a-manager a
+  said a a-manager '-5 hours' "You've hit your 5-hour limit · resets $(date -u -d '-30 min' '+%-I:%M%P') (UTC)"
+  echo claude-a-manager >> "$TMUX_STUB_SESSIONS"
+  export TMUX_STUB_SCREENS="$BATS_TEST_TMPDIR/screens"; mkdir -p "$TMUX_STUB_SCREENS"
+  printf ' What do you want to do?\n ❯ 1. Stop and wait for limit to reset\n   2. Switch to extra usage\n' > "$TMUX_STUB_SCREENS/claude-a-manager"
+  watch_as b
+  [[ $output == "WAKE a-manager its session claude-a-manager shows no prompt"* ]]
+  ! grep -q send-keys "$TMUX_STUB_LOG"
   watch_as b
   [ "$status" -eq 124 ]
 }
@@ -139,13 +153,15 @@ watch_as() { run timeout 5 "$REPO/bin/ct-manager" watch "$1"; }
   printf 'HOST=cloud\nMANAGED=(a b c)\n' > "$P/managers.conf"
   ws a-manager a
   said a a-manager '-5 hours' "You've hit your 5-hour limit · resets $(date -u -d '-30 min' '+%-I:%M%P') (UTC)"
+  printf 'claude-a-manager\nclaude-a-manager-cloud\n' >> "$TMUX_STUB_SESSIONS"
   watch_as b
-  [ "$output" = "WAKE a-manager" ]
-  rm -rf "$P/.managers-state"
+  grep -q 'send-keys -t =claude-a-manager: -l' "$TMUX_STUB_LOG"
+  rm -rf "$P/.managers-state"; : > "$TMUX_STUB_LOG"
   ws a-manager-cloud a
   said a a-manager-cloud '-5 hours' "You've hit your 5-hour limit · resets $(date -u -d '-30 min' '+%-I:%M%P') (UTC)"
   watch_as b
-  [ "$output" = "WAKE a-manager-cloud" ]
+  grep -q 'send-keys -t =claude-a-manager-cloud: -l' "$TMUX_STUB_LOG"
+  ! grep -q 'send-keys -t =claude-a-manager: ' "$TMUX_STUB_LOG"
 }
 
 @test "watch: a manager never moves by either name, though STAYS does not list it" {
