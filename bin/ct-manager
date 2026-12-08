@@ -12,6 +12,12 @@
 #   ct-manager notify <group> <profile> after moving <group> here to <profile>:
 #                                     hand the telling to <profile>'s manager
 #                                     on this host
+#   ct-manager ci                     where the CI review runs: its profile, its repos
+#   ct-manager ci login <profile>     start a long-lived token for <profile>
+#                                     (claude setup-token), print its sign-in link
+#   ct-manager ci set <profile> <code> finish it with the code the person pastes:
+#                                     set the token in every CI repo, never shown,
+#                                     and make <profile> the CI_PROFILE
 #
 # A profile is one Claude subscription (docs/workspace-conventions.md). When one
 # runs out of usage, its agents can move to another with `ct-profile transfer`,
@@ -38,6 +44,10 @@
 #   MIN_OUTAGE=0           an armed pair waits out a limit that resets sooner
 #                          than this (seconds); 0: it moves at once
 #   STAGGER=600            each later manager in MANAGED waits this much longer
+#   CI_PROFILE=b           the subscription the CI review bills, through a
+#                          CLAUDE_CODE_OAUTH_TOKEN secret (CI_SECRET names
+#                          another) in each of
+#   CI_SECRETS=(o/r:gh-x)  <owner/repo>:<gh command with admin on it>
 # Armed pairs, "<from> <to>" per line: <root>/.profiles/managers.armed.
 #
 # A profile is out when the newest usage-limit message in its transcripts
@@ -54,6 +64,7 @@ die() { echo "ct-manager: $*" >&2; exit 2; }
 key() { printf '%s' "$1" | tr -c 'A-Za-z0-9' '-'; }
 
 HOST="" MANAGED=() STAYS=() MIN_OUTAGE=0 STAGGER=600
+CI_PROFILE="" CI_SECRETS=() CI_SECRET=CLAUDE_CODE_OAUTH_TOKEN
 declare -A ONLY=() TOGETHER=() PEERS=()
 # shellcheck source=/dev/null
 [[ -f $conf ]] && . "$conf"
@@ -201,6 +212,9 @@ wake() { # manager workspace -> 0 woken or not running; 1 and why, when it could
 #   NOTIFY <group> <me> <manager> ...   <group> moved to me on this host: tell
 #                                       those managers on other hosts, which
 #                                       share my account
+#   CI <from> <reset> <repos>           CI_PROFILE is out: ask the person whether
+#                                       CI moves, once per outage, by the first
+#                                       manager in MANAGED that is not out
 watch() {
   local me="${1:-}" p q ws g now left age first rank mine mark day f why
   [[ -n $me ]] || me="$(basename "$(dirname "${CLAUDE_CONFIG_DIR:-}")")"
@@ -258,6 +272,16 @@ watch() {
           if ! why="$(wake "$(mgr_ws "$p")")"; then out+=("WAKE $(mgr_ws "$p") $why"); fi
         fi
       done
+      # the CI review's subscription is out: the first manager that is not asks
+      if [[ -n $CI_PROFILE && ${st[$CI_PROFILE]:-} == out ]]; then
+        first=""
+        for q in "${MANAGED[@]}"; do [[ ${st[$q]} == ok ]] && { first=$q; break; }; done
+        if [[ ${rs[$CI_PROFILE]} != - ]]; then mark="$state_dir/ci.$CI_PROFILE.${rs[$CI_PROFILE]}"
+        else mark="$state_dir/ci.$CI_PROFILE.$(date -u -d "${ht[$CI_PROFILE]}" +%F)"; fi
+        if [[ $first == "$me" && ! -e $mark ]]; then
+          out+=("CI $CI_PROFILE ${rs[$CI_PROFILE]} $(ci_repos)"); touch "$mark"
+        fi
+      fi
       # a group apart on this host: the first manager in MANAGED says so, daily
       if [[ $me == "${MANAGED[0]}" ]]; then
         for g in "${!TOGETHER[@]}"; do
@@ -283,6 +307,59 @@ peers() {
   local g="${1:-}" p="${2:-}" n
   [[ -n $g && -n $p ]] || die "usage: ct-manager peers <group> <profile>"
   for n in ${PEERS[$g]:-}; do echo "${n//\{profile\}/$p}"; done
+}
+
+# ci: the CI review's token. `login` starts `claude setup-token` for the profile
+# in a tmux session of its own and prints the sign-in link; `set` types in the
+# code the person pastes, reads the token off that screen, sets it in every
+# CI_SECRETS repo through the repo's gh command, and records CI_PROFILE in
+# managers.conf. The token is never printed, and never written to a file.
+ci_session=ct-ci-token
+ci_repos() { local e; for e in "${CI_SECRETS[@]}"; do printf '%s ' "${e%%:*}"; done | sed 's/ $//'; }
+ci_wait() { # <pattern>: wait for it on the token session's screen, print the screen
+  local i scr
+  for ((i = 0; i < ${CT_CI_WAIT:-90}; i++)); do
+    scr=$(tmux capture-pane -p -J -S - -t "=$ci_session:" 2>/dev/null) || scr=""
+    if grep -qE "$1" <<<"$scr"; then printf '%s\n' "$scr"; return 0; fi
+    sleep 1
+  done
+  return 1
+}
+ci() {
+  local sub="${1:-}" p="${2:-}" code="${3:-}" scr tok e repo gh failed=0
+  if [[ -z $sub ]]; then echo "CI ${CI_PROFILE:--} $(ci_repos)"; return 0; fi
+  ((${#CI_SECRETS[@]})) || die "no CI_SECRETS in $conf"
+  [[ $p =~ ^[a-z0-9-]+$ && -d $root/.profiles/$p/claude ]] || die "no profile '$p'"
+  case "$sub" in
+    login)
+      tmux kill-session -t "=$ci_session" 2>/dev/null
+      tmux new-session -d -s "$ci_session" -x 250 -y 50 \
+        "CLAUDE_CONFIG_DIR=$root/.profiles/$p/claude claude setup-token; sleep 3600" || die "tmux failed"
+      scr=$(ci_wait 'https://') || die "no sign-in link from claude setup-token (tmux session $ci_session)"
+      grep -oE 'https://[^ ]+' <<<"$scr" | head -1
+      echo "sign in as $p's account, then: ct-manager ci set $p <code>" >&2 ;;
+    set)
+      [[ -n $code ]] || die "usage: ct-manager ci set <profile> <code>"
+      tmux has-session -t "=$ci_session" 2>/dev/null || die "no token session: ct-manager ci login $p first"
+      tmux send-keys -t "=$ci_session:" -l "$code" && tmux send-keys -t "=$ci_session:" Enter
+      scr=$(ci_wait 'Store this token') || die "no token on the screen of tmux session $ci_session (a wrong code?)"
+      # only the lines between its heading and the next: a joined screen would
+      # glue that line's words onto the token
+      tok=$(sed -n '/Your OAuth token/,/Store this token/p' <<<"$scr" | sed '1d;$d' | tr -d ' \r\n')
+      [[ $tok =~ ^sk-ant-oat[0-9]+-[A-Za-z0-9_-]+$ ]] || die "what setup-token printed is not a token; nothing set"
+      tmux kill-session -t "=$ci_session" 2>/dev/null
+      for e in "${CI_SECRETS[@]}"; do
+        repo="${e%%:*}" gh="${e#*:}"
+        if printf '%s' "$tok" | "$gh" secret set "$CI_SECRET" -R "$repo" >/dev/null 2>&1; then echo "set $CI_SECRET in $repo ($gh)"
+        else echo "FAILED to set $CI_SECRET in $repo ($gh)"; failed=1; fi
+      done
+      tok=""
+      ((failed)) && die "CI_PROFILE left at ${CI_PROFILE:--}: set the failed repos, then CI_PROFILE=$p in $conf"
+      if grep -q '^CI_PROFILE=' "$conf"; then sed -i "s/^CI_PROFILE=.*/CI_PROFILE=$p/" "$conf"
+      else echo "CI_PROFILE=$p" >> "$conf"; fi
+      echo "CI_PROFILE=$p" ;;
+    *) die "usage: ct-manager ci [login <profile> | set <profile> <code>]" ;;
+  esac
 }
 
 # init: the profile's manager workspace, its brief linked in as CLAUDE.md,
@@ -312,6 +389,7 @@ case "${1:-}" in
   init)   shift; init "$@" ;;
   peers)  shift; peers "$@" ;;
   notify) shift; notify "$@" ;;
+  ci)     shift; ci "$@" ;;
   -h|--help|help) sed -n '2,/^set -uo/{/^set -uo/d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
-  *) die "usage: ct-manager status | watch [<profile>] | init <profile> [<workspace>] | peers <group> <profile> | notify <group> <profile>" ;;
+  *) die "usage: ct-manager status | watch [<profile>] | init <profile> [<workspace>] | peers <group> <profile> | notify <group> <profile> | ci [login|set ...]" ;;
 esac

@@ -239,3 +239,81 @@ watch_as() { run timeout 5 "$REPO/bin/ct-manager" watch "$1"; }
   watch_as b
   [ "$output" = "TAKE w1 a" ]
 }
+
+@test "watch: when CI_PROFILE is out, the first manager that is not says CI, once per outage" {
+  ws w1 a
+  said a w1 '-10 min' "$(weekly '+2 days')"
+  printf 'MANAGED=(a b c)\nCI_PROFILE=a\nCI_SECRETS=(o/one:gh-x o/two:gh-y)\n' > "$P/managers.conf"
+  watch_as c
+  [ "$status" -eq 124 ]
+  watch_as b
+  [[ ${lines[0]} == "OUT a "*" w1" ]]
+  [[ ${lines[1]} == "CI a "*" o/one o/two" ]]
+  watch_as b
+  [ "$status" -eq 124 ]
+}
+
+@test "watch: CI on a profile that is ok says nothing" {
+  ws w1 a
+  said a w1 '-10 min' "$(weekly '+2 days')"
+  printf 'MANAGED=(a b c)\nCI_PROFILE=b\nCI_SECRETS=(o/one:gh-x)\n' > "$P/managers.conf"
+  watch_as b
+  [ "${#lines[@]}" -eq 1 ]
+  [[ $output == "OUT a "* ]]
+}
+
+ci_setup() { # gh stubs that log their argv and the secret they were handed
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  for g in gh-x gh-y; do
+    printf '#!/usr/bin/env bash\n[ -n "${GH_FAIL:-}" ] && [ "$GH_FAIL" = "%s" ] && exit 1\necho "%s $* <$(cat)>" >> "%s"\n' \
+      "$g" "$g" "$BATS_TEST_TMPDIR/gh.log" > "$BATS_TEST_TMPDIR/bin/$g"
+    chmod +x "$BATS_TEST_TMPDIR/bin/$g"
+  done
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH" TMUX_STUB_SCREENS="$BATS_TEST_TMPDIR/screens" CT_CI_WAIT=1
+  mkdir -p "$TMUX_STUB_SCREENS"
+  printf 'MANAGED=(a b c)\nCI_PROFILE=a\nCI_SECRETS=(o/one:gh-x o/two:gh-y)\n' > "$P/managers.conf"
+}
+
+@test "ci names the CI review's profile and repos" {
+  ci_setup
+  run "$REPO/bin/ct-manager" ci
+  [ "$output" = "CI a o/one o/two" ]
+}
+
+@test "ci login starts setup-token on the profile and prints its sign-in link" {
+  ci_setup
+  printf ' Use the URL below to sign in\nhttps://claude.ai/oauth/authorize?abc\n Paste code here if prompted\n' > "$TMUX_STUB_SCREENS/ct-ci-token"
+  run "$REPO/bin/ct-manager" ci login b
+  [ "$status" -eq 0 ]
+  [[ ${lines[0]} == "https://claude.ai/oauth/authorize?abc" ]]
+  grep -q "new-session -d -s ct-ci-token .*CLAUDE_CONFIG_DIR=$P/b/claude claude setup-token" "$TMUX_STUB_LOG"
+}
+
+@test "ci set puts the token in every repo, never shows it, and moves CI_PROFILE" {
+  ci_setup
+  echo ct-ci-token >> "$TMUX_STUB_SESSIONS"
+  printf ' Your OAuth token (valid for 1 year):\n sk-ant-oat01-AbC_d-\n e9ZZ\n Store this token securely. You will not see it again.\n' > "$TMUX_STUB_SCREENS/ct-ci-token"
+  run "$REPO/bin/ct-manager" ci set b the-code
+  [ "$status" -eq 0 ]
+  [[ $output != *sk-ant* ]]
+  grep -q -- "send-keys -t =ct-ci-token: -l the-code" "$TMUX_STUB_LOG"
+  grep -qx "gh-x secret set CLAUDE_CODE_OAUTH_TOKEN -R o/one <sk-ant-oat01-AbC_d-e9ZZ>" "$BATS_TEST_TMPDIR/gh.log"
+  grep -qx "gh-y secret set CLAUDE_CODE_OAUTH_TOKEN -R o/two <sk-ant-oat01-AbC_d-e9ZZ>" "$BATS_TEST_TMPDIR/gh.log"
+  grep -qx 'CI_PROFILE=b' "$P/managers.conf"
+  ! grep -q 'CI_PROFILE=a' "$P/managers.conf"
+  ! grep -q ct-ci-token "$TMUX_STUB_SESSIONS"
+}
+
+@test "ci set refuses what is not a token, and keeps CI_PROFILE when a repo fails" {
+  ci_setup
+  echo ct-ci-token >> "$TMUX_STUB_SESSIONS"
+  printf ' Your OAuth token (valid for 1 year):\n Error: invalid code\n Store this token securely.\n' > "$TMUX_STUB_SCREENS/ct-ci-token"
+  run "$REPO/bin/ct-manager" ci set b bad
+  [ "$status" -eq 2 ]
+  [ ! -e "$BATS_TEST_TMPDIR/gh.log" ]
+  printf ' Your OAuth token (valid for 1 year):\n sk-ant-oat01-good\n Store this token securely.\n' > "$TMUX_STUB_SCREENS/ct-ci-token"
+  GH_FAIL=gh-y run "$REPO/bin/ct-manager" ci set b code
+  [ "$status" -eq 2 ]
+  [[ $output == *"FAILED to set CLAUDE_CODE_OAUTH_TOKEN in o/two"* ]]
+  grep -qx 'CI_PROFILE=a' "$P/managers.conf"
+}
