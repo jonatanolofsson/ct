@@ -138,6 +138,56 @@ watch_as() { run timeout 5 "$REPO/bin/ct-manager" watch "$1"; }
   [ "$status" -eq 124 ]
 }
 
+@test "watch: once its profile resets, a manager is told to wake its agents that stopped on the limit, once a stop" {
+  ws a-manager a; ws w1 a; ws w2 a; ws w3 a
+  local five="You've hit your 5-hour limit · resets $(date -u -d '-30 min' '+%-I:%M%P') (UTC)"
+  said a w1 '-5 hours' "$five"
+  said a w2 '-6 hours'; said a w2 '-5 hours' "$five"
+  said a w3 '-5 hours' "$five"; said a w3 '-10 min'
+  said a a-manager '-5 hours' "$five"
+  watch_as a
+  [ "$output" = "RESUME w1 w2" ]
+  watch_as a
+  [ "$status" -eq 124 ]
+  said a w1 '-2 min' "$five"; said a w3 '-1 min'   # stopped again; the profile is back
+  watch_as a
+  [ "$output" = "RESUME w1" ]
+}
+
+@test "watch: an out profile's manager wakes nobody" {
+  ws w1 a
+  said a w1 '-10 min' "$(weekly '+2 days')"
+  watch_as a
+  [ "$status" -eq 124 ]
+}
+
+@test "watch: CI_PROFILE's manager, back from a limit, is told to re-run CI, once an outage" {
+  ws w1 a
+  said a w1 '-5 hours' "You've hit your 5-hour limit · resets $(date -u -d '-30 min' '+%-I:%M%P') (UTC)"
+  said a w1 '-10 min'
+  printf 'MANAGED=(a b c)\nCI_PROFILE=a\nCI_SECRETS=(o/one:gh-x o/two:gh-y)\n' > "$P/managers.conf"
+  watch_as b
+  [ "$status" -eq 124 ]
+  watch_as a
+  [[ $output == "RERUN "*" o/one:gh-x o/two:gh-y" ]]
+  watch_as a
+  [ "$status" -eq 124 ]
+}
+
+@test "watch: no RERUN for a limit over a week old, or without CI" {
+  ws w1 a
+  said a w1 '-8 days' "You've hit your 5-hour limit · resets $(date -u -d '-8 days +2 hours' '+%-I:%M%P') (UTC)"
+  said a w1 '-1 days'
+  printf 'MANAGED=(a b c)\nCI_PROFILE=a\nCI_SECRETS=(o/one:gh-x)\n' > "$P/managers.conf"
+  watch_as a
+  [ "$status" -eq 124 ]
+  said a w1 '-3 hours' "You've hit your 5-hour limit · resets $(date -u -d '-1 hour' '+%-I:%M%P') (UTC)"
+  said a w1 '-10 min'
+  printf 'MANAGED=(a b c)\n' > "$P/managers.conf"
+  watch_as a
+  [ "$status" -eq 124 ]
+}
+
 @test "watch: managers and STAYS never move, and an out manager does nothing" {
   ws a-manager a; ws mine a
   said a mine '-10 min' "$(weekly '+2 days')"
