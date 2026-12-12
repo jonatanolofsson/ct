@@ -177,6 +177,11 @@ like a workspace agent. `CT_AGENT_FORGET=1`, with the same two variables, unpins
 Claude keys a conversation on its directory, so ct refuses to pin from anywhere else. A `--resume`
 from the wrong directory would silently start an empty conversation.
 
+The workspace agent never resumes a conversation pinned under another name, so no conversation runs
+twice. A pin under the workspace's own name, made from the workspace root, says which conversation
+the workspace agent resumes, instead of the newest. Use it when the newest belongs to a fork.
+`CT_FRESH=1` drops that pin.
+
 ## Docs
 
 - [Integrating ct into a container/pod bootstrap](docs/bootstrap-integration.md), including autostart
