@@ -412,6 +412,19 @@ mkpin() { # name session-id dir
   grep -q -- "new-session -d -s claude-forky -c $HOME/dev/agent-one/wt .*claude --resume fork-1234 --name forky .*machine" "$TMUX_STUB_LOG"
 }
 
+@test "a workspace's pins each come back on their own conversation: none runs twice, none is skipped" {
+  touch "$HOME/.ct-autostart"
+  mkrecord agent-two ''
+  mkpin agent-one coord-1111 "$HOME/dev/agent-one"   # the workspace agent's, pinned under its name
+  mkpin one-fork fork-2222 "$HOME/dev/agent-one"     # a fork's, in the same directory
+  touch -d '-1 hour' "$HOME/.claude/projects/"*agent-one/coord-1111.jsonl   # the fork's is the newest
+  run env CT_AUTOSTART_NO_WARMUP=1 "$REPO/bin/ct-autostart"
+  [ "$status" -eq 0 ]
+  grep -q -- "new-session -d -s claude-agent-one .*--resume coord-1111" "$TMUX_STUB_LOG"
+  grep -q -- "new-session -d -s claude-one-fork .*--resume fork-2222" "$TMUX_STUB_LOG"
+  [ "$(grep -c -- '--resume fork-2222' "$TMUX_STUB_LOG")" -eq 1 ]
+}
+
 @test "a pinned session's health is read by its own name; --restart stops it" {
   touch "$HOME/.ct-autostart"
   mkpin forky fork-1234 "$HOME/dev/agent-one/wt"

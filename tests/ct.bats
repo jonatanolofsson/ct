@@ -438,6 +438,64 @@ cmd_words() { # session-name -> sets the array W
   [ ! -e "$HOME/.local/share/ct/sessions/alpha-fork" ]
 }
 
+mkpin() { # name session-id dir
+  mkdir -p "$HOME/.local/share/ct/sessions"
+  printf 'claude %s %s %s\n' "$2" "$1" "$3" > "$HOME/.local/share/ct/sessions/$1"
+}
+
+@test "the workspace agent never resumes a conversation pinned here under another name" {
+  mkts "$HOME/dev/agent-alpha" "main-1111" 200
+  sleep 1
+  mkts "$HOME/dev/agent-alpha" "fork-2222" 200       # newer, but a fork's
+  mkpin alpha-fork fork-2222 "$HOME/dev/agent-alpha"
+  ( cd "$HOME/dev/agent-alpha" && "$REPO/bin/ct" )
+  grep -q -- '--resume main-1111' "$TMUX_STUB_LOG"
+  ! grep -q -- 'fork-2222' "$TMUX_STUB_LOG"
+  # a pin of another directory hides nothing here
+  : > "$TMUX_STUB_LOG"; : > "$TMUX_STUB_SESSIONS"
+  mkpin alpha-fork fork-2222 "$HOME/dev/agent-alpha/wt"
+  ( cd "$HOME/dev/agent-alpha" && "$REPO/bin/ct" )
+  grep -q -- '--resume fork-2222' "$TMUX_STUB_LOG"
+}
+
+@test "a pin under the workspace's own name decides the workspace agent's conversation" {
+  mkts "$HOME/dev/agent-alpha" "coord-1111" 200
+  ( cd "$HOME/dev/agent-alpha" && CT_SESSION_ID=coord-1111 CT_NAME=agent-alpha "$REPO/bin/ct" )
+  sleep 1
+  mkts "$HOME/dev/agent-alpha" "stray-3333" 200      # newer, and pinned by no one
+  : > "$TMUX_STUB_LOG"; : > "$TMUX_STUB_SESSIONS"
+  ( cd "$HOME/dev/agent-alpha" && "$REPO/bin/ct" )
+  grep -q -- '-s claude-agent-alpha .*--resume coord-1111' "$TMUX_STUB_LOG"
+  ! grep -q -- 'stray-3333' "$TMUX_STUB_LOG"
+}
+
+@test "a workspace pin whose conversation is gone: the newest is resumed, and ct says why" {
+  mkpin agent-alpha gone-0000 "$HOME/dev/agent-alpha"
+  mkts "$HOME/dev/agent-alpha" "main-1111" 200
+  run bash -c "cd '$HOME/dev/agent-alpha' && '$REPO/bin/ct'"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"names gone-0000, which is not under"* ]]
+  grep -q -- '--resume main-1111' "$TMUX_STUB_LOG"
+}
+
+@test "CT_FRESH drops the pin under the workspace's own name, and only that one" {
+  mkts "$HOME/dev/agent-alpha" "coord-1111" 200
+  mkpin agent-alpha coord-1111 "$HOME/dev/agent-alpha"
+  mkpin alpha-fork fork-2222 "$HOME/dev/agent-alpha"
+  ( cd "$HOME/dev/agent-alpha" && CT_FRESH=1 "$REPO/bin/ct" )
+  ! grep -q -- '--resume' "$TMUX_STUB_LOG"
+  [ ! -e "$HOME/.local/share/ct/sessions/agent-alpha" ]
+  [ -e "$HOME/.local/share/ct/sessions/alpha-fork" ]
+}
+
+@test "pinned: the workspace agent's name is refused outside the workspace root" {
+  local dir="$HOME/dev/agent-alpha/wt"; mkdir -p "$dir"; mkts "$dir" "fork-1234" 10
+  run bash -c "cd '$dir' && CT_SESSION_ID=fork-1234 CT_NAME=agent-alpha '$REPO/bin/ct'"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"pin a conversation in $dir under another name"* ]]
+  ! grep -q new-session "$TMUX_STUB_LOG"
+}
+
 # --- where the agent is (v0.6.0): CT_WORKSPACE and WORKSPACE_ROOT
 
 @test "every session is told its workspace and the root, for the conventions' recipe" {

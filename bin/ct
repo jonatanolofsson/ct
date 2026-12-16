@@ -276,6 +276,12 @@ fi
 if [[ -n $pinned ]]; then display="$CT_NAME"; else display="${workspace##*/}"; fi
 base="$(printf '%s' "$display" | tr -c 'A-Za-z0-9_-' '-')"
 name="$agent-$base"
+# A pin named after its workspace takes the workspace agent's tmux name, so it
+# must hold that agent's conversation, which lives in the workspace root.
+if [[ -n $pinned && $workspace != "$agent_ws" && $base == "$(printf '%s' "${agent_ws##*/}" | tr -c 'A-Za-z0-9_-' '-')" ]]; then
+  echo "ct: $CT_NAME is the name of $agent_ws's own agent; pin a conversation in $workspace under another name" >&2
+  exit 2
+fi
 
 # Which Claude config the agent of a workspace uses: its profile's
 # (<root>/.profiles/<name>/claude, which the workspace .envrc exports as
@@ -603,17 +609,49 @@ cmd="claude"
 # Transcript dirs are the cwd with '/' turned into '-', so they START WITH A
 # HYPHEN: ls/find/stat parse that as an option. Bash globs only.
 #
+# Never a conversation pinned under another name: that one runs in its own
+# session (a fork, a second agent), and resuming it here too puts two processes
+# on one transcript. (Observed 2026-12-12: after a pod restart a fork's
+# conversation, the newest, came up as its workspace's agent as well.)
 ct_pick_session() {
-  local dir="$1" min="${CT_MIN_LINES:-50}" key best=""
+  local dir="$1" min="${CT_MIN_LINES:-50}" key best="" taken
   key="$(transcripts "$dir")"
   glob_any "$key" '*.jsonl' || return 1
+  taken=$'\n'"$(pinned_elsewhere "$dir")"$'\n'
   # newest first; take the first one that is more than a stub
   while IFS= read -r f; do
+    [[ $taken == *$'\n'"$(basename "$f" .jsonl)"$'\n'* ]] && continue
     if [[ $(wc -l < "$f") -ge $min ]]; then best="$f"; break; fi
   done < <(ls -t "$key"/*.jsonl 2>/dev/null)
   [[ -n "$best" ]] || return 1
   # the filename without .jsonl IS the session id `claude --resume` accepts
   basename "$best" .jsonl
+}
+
+# The conversations pinned in this directory under a name other than this
+# session's, one id per line.
+pinned_elsewhere() { # dir
+  local f a id dir
+  for f in "$pins"/*; do
+    [[ -f $f && ${f##*/} != "$base" ]] || continue
+    read -r a id _ dir < "$f" || true
+    if [[ $a == claude && -n $id && $dir == "$1" ]]; then printf '%s\n' "$id"; fi
+  done
+}
+
+# A pin under the workspace's own name is the workspace agent's: it gets the
+# agent's tmux name, so whichever ct-autostart starts first, the workspace agent
+# runs in it. That agent resumes the pinned conversation, not the newest one.
+own_pin() { # workspace -> the id pinned under its own name, if that is here
+  local a id dir
+  [[ -f $pins/$base ]] || return 1
+  read -r a id _ dir < "$pins/$base" || true
+  [[ $a == claude && -n $id && $dir == "$1" ]] || return 1
+  if [[ ! -e "$(transcripts "$1")/$id.jsonl" ]]; then
+    echo "ct: the pin $base names $id, which is not under $1 — resuming the newest conversation instead" >&2
+    return 1
+  fi
+  printf '%s\n' "$id"
 }
 
 # ct-autostart writes ~/.ct-login-needed while a Claude login fails at start
@@ -638,7 +676,7 @@ if [[ -n $pinned ]]; then
   fi
   sid="$pinned"
 elif ((resuming == 0)) && [[ -z "${CT_FRESH:-}" ]]; then
-  sid="$(ct_pick_session "$workspace")" || sid=""
+  sid="$(own_pin "$workspace")" || sid="$(ct_pick_session "$workspace")" || sid=""
 fi
 if [[ -n $sid ]]; then
   cmd+=" --resume $(printf '%q' "$sid")"
@@ -773,6 +811,12 @@ if [[ -n $pinned ]]; then
   printf 'claude %s %s %s\n' "$pinned" "$CT_NAME" "$workspace" > "$pins/$base"
 else
   record_add claude
+  # A fresh conversation is the workspace agent's from now on; a pin under the
+  # workspace's own name would bring the old one back at the next start.
+  if [[ -n ${CT_FRESH:-} && -f $pins/$base ]]; then
+    rm -f "$pins/$base"
+    echo "ct: CT_FRESH: dropped the pin $base, so the new conversation is the one resumed from now on" >&2
+  fi
 fi
 ws_envrc_write
 ws_envrc_migrate
