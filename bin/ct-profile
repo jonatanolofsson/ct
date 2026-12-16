@@ -10,9 +10,10 @@
 #   ct-profile transfer <workspace> <name>
 #                                      move a workspace's agent onto that
 #                                      profile: stop it, bring its conversations
-#                                      along, point the workspace at the profile
-#                                      (its other logins pinned where they
-#                                      were), start it again
+#                                      and the files it sent along, point the
+#                                      workspace at the profile (its other
+#                                      logins pinned where they were), start it
+#                                      again
 #
 # A profile is <root>/.profiles/<name>/ (docs/workspace-conventions.md); a
 # workspace naming it in its .envrc gets CLAUDE_CONFIG_DIR=<profile>/claude.
@@ -121,6 +122,11 @@ copy_conversations() { # workspace-dir profile org (empty: a plain copy)
     fi
     copy_history "$id" "$new" "$name"
     copy_uploads "$id" "$new" "$name"
+    local copies=("$to/$new.jsonl")
+    if [[ -d $to/$new ]]; then
+      while IFS= read -r -d '' s; do copies+=("$s"); done < <(find "$to/$new" -name '*.jsonl' -print0)
+    fi
+    bring_sent_files "$root/.profiles/$name/claude" "${copies[@]}" || true   # never a reason to fail a transfer
     lines="$(wc -l < "$to/$new.jsonl")"
     if (( lines >= rc_scan_lines )); then
       # Last resort: the file-history rows, /rewind's checkpoints of edited
@@ -376,6 +382,7 @@ transfer() { # workspace profile
     if has_transcripts "$tp"; then mv "$tp" "$tp.superseded-$(date -u +%Y%m%dT%H%M%S)"; fi
     copy_conversations "$x" "$to" "$org"
   done
+  report_sent_files
   # A pinned session's record follows its conversation to the new id.
   for f in "$pins"/*; do
     [[ -f $f ]] || continue
@@ -500,6 +507,86 @@ upload_paths() { # old-id new-id profile
   printf '%s' "$script"
 }
 re_quote() { printf '%s' "$1" | sed 's/[][\.^$*|]/\\&/g'; }
+
+# The files an agent has sent the person (SendUserFile). Claude Code uploads each
+# one to the signed-in account's storage, and the transcript keeps its id, in the
+# result's attachments and in its text. Another account cannot open that id: the
+# remote session on the new profile shows "Image unavailable". So a relinking
+# transfer uploads each file again, with the new profile's login, and puts the
+# new id in the copy; the original conversation keeps the old one.
+#
+# The file comes from disk when its recorded sha256 says it is unchanged, else
+# from the old account, with the old profile's login. (Older rows record no
+# hash, and agents delete what they sent, so most are downloaded.)
+#
+# The two routes are Claude Code's own (read from claude 2.1.348), not a public
+# interface: they may change or refuse any day. Whatever fails here, the old id
+# stays, the transfer goes on, and report_sent_files names the file. A login is
+# used as it is, never refreshed: that would replace it under the agents running
+# on it. Its token goes to curl on stdin, so it is in no command line and no log.
+files_api=https://api.anthropic.com/api/oauth
+sent_wait="${CT_TRANSFER_FILES_WAIT:-300}"   # seconds into a transfer after which no further file is tried: the agent is stopped meanwhile
+declare -A resent=() unsent=()   # file id -> its new id; file id -> its path, and why it stayed
+
+files_curl() { # config-dir curl-args...: one request with that Claude's login
+  local tok cfg="$1"; shift
+  tok="$(jq -r '.claudeAiOauth.accessToken // empty' "$cfg/.credentials.json" 2>/dev/null)" || tok=""
+  [[ $tok =~ ^[A-Za-z0-9._~+/=-]+$ ]] || { echo "no claude.ai login in $cfg" >&2; return 1; }
+  # -q: no ~/.curlrc, which could log the request. No -L: a redirect would take the login along.
+  printf 'header = "Authorization: Bearer %s"\n' "$tok" |
+    curl -q -fsS --proto =https --connect-timeout 10 -m 60 -K - "$@"
+}
+
+carry_file() { # id path sha256 media-type new-config-dir scratch-dir: sets nid, or why not
+  local id="$1" path="$2" sha="$3" mt="$4" to="$5" tmp="$6" fname
+  nid="" why=""
+  if [[ -n $sha && $path == /* && -f $path && "$(sha256sum < "$path" 2>/dev/null)" == "$sha "* ]]; then
+    cp -- "$path" "$tmp/file" 2>/dev/null || { why="could not be read"; return 1; }
+  else
+    why="$(files_curl "$from_cfg" -o "$tmp/file" "$files_api/files/$id/content" 2>&1)" ||
+      { why="not downloaded: ${why//$'\n'/ }"; return 1; }
+  fi
+  fname="$(printf '%s' "${path##*/}" | tr -d '[:cntrl:]' | sed 's/[\\"]/\\&/g')"
+  [[ $mt =~ ^[a-z0-9.+-]+/[a-z0-9.+-]+$ ]] || mt=application/octet-stream
+  why="$(files_curl "$to" -o "$tmp/answer" -F "file=@\"$tmp/file\";filename=\"${fname:-file}\";type=$mt" "$files_api/file_upload" 2>&1)" ||
+    { why="not uploaded: ${why//$'\n'/ }"; return 1; }
+  nid="$(jq -r '.file_uuid // empty' "$tmp/answer" 2>/dev/null)" || nid=""
+  [[ $nid =~ ^[0-9a-f-]{36}$ ]] || { nid="" why="not uploaded: the answer names no file"; return 1; }
+}
+
+bring_sent_files() { # new-config-dir transcript...: the copies of one conversation
+  local to="$1" id path sha mt nid why tmp f script=""; shift
+  tmp="$(mktemp -d)" || return 0
+  while IFS=$'\x1f' read -r id path sha mt; do
+    [[ $id =~ ^[0-9a-f-]{36}$ ]] || continue
+    if [[ -z ${resent[$id]:-} && -z ${unsent[$id]:-} ]]; then
+      if ((SECONDS >= sent_wait)); then unsent[$id]="$path (no time left: CT_TRANSFER_FILES_WAIT=$sent_wait seconds)"
+      elif carry_file "$id" "$path" "$sha" "$mt" "$to" "$tmp"; then resent[$id]=$nid
+      else unsent[$id]="$path ($why)"; fi
+      rm -f "$tmp/file" "$tmp/answer"
+    fi
+    # Only in the rows that carry the file: a turn that quotes the id keeps its words.
+    if [[ -n ${resent[$id]:-} ]]; then script+="/\"file_uuid\":\"$id\"/s/$id/${resent[$id]}/g"$'\n'; fi
+  done < <(cat -- "$@" | grep -F '"file_uuid":"' | jq -Rr 'fromjson? | .toolUseResult | objects | .attachments | arrays | .[] | objects
+      | select(.file_uuid | type == "string") | [.file_uuid, .path // "", .content_sha256 // "", .media_type // ""]
+      | map(tostring) | join("\u001f")' | sort -u)
+  rm -rf "$tmp"
+  [[ -n $script ]] || return 0
+  for f in "$@"; do
+    grep -qF '"file_uuid":"' "$f" || continue
+    if sed -f <(printf '%s' "$script") "$f" > "$f.ct-tmp" && chmod --reference="$f" "$f.ct-tmp" && touch -r "$f" "$f.ct-tmp"; then
+      mv "$f.ct-tmp" "$f"
+    else rm -f "$f.ct-tmp"; fi
+  done
+}
+
+report_sent_files() {
+  local id
+  if ((${#resent[@]})); then echo "ct-profile: ${#resent[@]} file(s) the agent had sent came along" >&2; fi
+  ((${#unsent[@]})) || return 0
+  echo "ct-profile: ${#unsent[@]} file(s) the agent had sent did not, and show as unavailable in its new remote session:" >&2
+  for id in "${!unsent[@]}"; do echo "  ${unsent[$id]}" >&2; done
+}
 
 has_transcripts() { local f; for f in "$1"/*.jsonl; do [[ -e $f ]] && return 0; done; return 1; }
 ws_key() { printf '%s' "${1##*/}" | tr -c 'A-Za-z0-9_-' '-'; }   # as ct-autostart names sessions

@@ -244,6 +244,14 @@ still over the limit, the transfer leaves out its file checkpoints too, and says
 files edited before the transfer. If even that is not enough, it says so as well. The back-fill itself is capped by
 Claude Code at the last 200 events.
 
+**Files the agent sent you come along.** A file sent with `SendUserFile` is stored in the claude.ai account that
+was signed in, and another account cannot open it: the new remote session would say "Image unavailable". So a
+relinking transfer uploads each one again with the new profile's login, from disk when its recorded hash says it is
+unchanged, else downloaded with the old profile's login, and the copied conversation names the new upload. It uses
+the routes Claude Code itself uses, which are no public interface and may change. A file that cannot be brought
+(the old login has expired, the account no longer has it) never stops a transfer: its old id stays, and the
+transfer names it. `CT_TRANSFER_FILES_WAIT` (300) is how many seconds into a transfer it stops trying further files.
+
 **A gateway profile has no Remote Control.** Claude Code offers Remote Control only through `api.anthropic.com`,
 so an agent on a gateway profile is reached in its terminal, or through an agent that is on Remote Control. Its
 conversations are copied as they are, without relinking.
