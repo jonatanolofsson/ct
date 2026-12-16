@@ -347,6 +347,108 @@ owned_transcript() { # dir id: a conversation that also names its old account an
   [ -f "$P/old/claude/projects/$key/$id.jsonl" ]
 }
 
+OLD_FILE=f0f0f0f0-0000-0000-0000-000000000001
+sent_row() { # session-id file-id path [sha256]: a SendUserFile result, as Claude Code writes it
+  jq -cn --arg s "$1" --arg f "$2" --arg p "$3" --arg h "${4:-}" '{type: "user", uuid: ("u-" + $f), sessionId: $s,
+    message: {role: "user", content: [{type: "tool_result", tool_use_id: "t1", content: ("1 file delivered to user.\n  " + $p + " → file_uuid: " + $f)}]},
+    toolUseResult: {attachments: [{path: $p, size: 3, media_type: "image/png", file_uuid: $f} + (if $h == "" then {} else {content_sha256: $h} end)]}}'
+}
+accounts() { # a login for the machine's ~/.claude and one for profile acme, with their storage
+  "$REPO/bin/ct-profile" new acme
+  signed_in acme
+  echo '{"claudeAiOauth":{"accessToken":"tok-old"}}' > "$HOME/.claude/.credentials.json"
+  echo '{"claudeAiOauth":{"accessToken":"tok-new"}}' > "$P/acme/claude/.credentials.json"
+  export CURL_STUB_ACCOUNTS="$BATS_TEST_TMPDIR/accounts" CURL_STUB_LOG="$BATS_TEST_TMPDIR/curl.log"
+  mkdir -p "$CURL_STUB_ACCOUNTS/tok-old" "$CURL_STUB_ACCOUNTS/tok-new"
+  key="$(printf '%s' "$HOME/dev/agent-alpha" | tr -c 'A-Za-z0-9' '-')"
+  src="$HOME/.claude/projects/$key"; dst="$P/acme/claude/projects/$key"; old=11111111-1111-1111-1111-111111111111
+  linked_transcript "$src" "$old"
+}
+
+@test "a relinking transfer brings the files the agent sent: downloaded from the old account, uploaded to the new one" {
+  accounts
+  echo png > "$CURL_STUB_ACCOUNTS/tok-old/$OLD_FILE"
+  sent_row "$old" "$OLD_FILE" '/gone/a "b"; c.png' >> "$src/$old.jsonl"
+  echo '{"type":"assistant","uuid":"q1","sessionId":"'"$old"'","message":"a row has \"file_uuid\":\"'"$OLD_FILE"'\""}' >> "$src/$old.jsonl"
+  mkdir -p "$src/$old/subagents"
+  sent_row "$old" "$OLD_FILE" '/gone/a "b"; c.png' > "$src/$old/subagents/agent-a1.jsonl"
+  touch -d '2026-01-01 00:00' "$src/$old.jsonl"; before="$(sha256sum < "$src/$old.jsonl")"
+  run "$REPO/bin/ct-profile" transfer "$HOME/dev/agent-alpha" acme
+  [ "$status" -eq 0 ]
+  [[ $output == *"1 file(s) the agent had sent came along"* ]]
+  [[ $output != *"unavailable"* ]]
+  new="$(basename "$(ls "$dst"/*.jsonl)" .jsonl)"
+  for f in "$dst/$new.jsonl" "$dst/$new/subagents/agent-a1.jsonl"; do
+    id="$(jq -r 'select(.toolUseResult) | .toolUseResult.attachments[0].file_uuid' "$f")"
+    cmp "$CURL_STUB_ACCOUNTS/tok-new/$id" "$CURL_STUB_ACCOUNTS/tok-old/$OLD_FILE"
+    jq -e --arg id "$id" 'select(.toolUseResult) | .message.content[0].content | endswith("file_uuid: " + $id)' "$f"
+  done
+  # one upload for both transcripts, under the file's own name
+  [ "$(grep -c file_upload "$CURL_STUB_LOG")" = 1 ]
+  grep -qF 'filename="a \"b\"; c.png";type=image/png' "$CURL_STUB_ACCOUNTS/tok-new.forms/$id"
+  # a turn that quotes the id keeps its words, the copy its age, the original everything
+  jq -e --arg id "$OLD_FILE" 'select(.uuid == "q1") | .message | contains($id)' "$dst/$new.jsonl"
+  [ "$(stat -c %Y "$dst/$new.jsonl")" = "$(stat -c %Y "$src/$old.jsonl")" ]
+  [ "$(sha256sum < "$src/$old.jsonl")" = "$before" ]
+  # no login in any command line or in the output
+  run grep -c 'tok-' "$CURL_STUB_LOG"
+  [ "$output" = 0 ]
+}
+
+@test "a sent file still on disk is used when its hash says it is unchanged, and downloaded when not" {
+  accounts
+  two=f0f0f0f0-0000-0000-0000-000000000002
+  echo same > "$BATS_TEST_TMPDIR/same.png"; echo edited > "$BATS_TEST_TMPDIR/edited.png"
+  echo as-sent > "$CURL_STUB_ACCOUNTS/tok-old/$two"
+  sent_row "$old" "$OLD_FILE" "$BATS_TEST_TMPDIR/same.png" "$(echo same | sha256sum | cut -d' ' -f1)" >> "$src/$old.jsonl"
+  sent_row "$old" "$two" "$BATS_TEST_TMPDIR/edited.png" "$(echo as-sent | sha256sum | cut -d' ' -f1)" >> "$src/$old.jsonl"
+  run "$REPO/bin/ct-profile" transfer "$HOME/dev/agent-alpha" acme
+  [ "$status" -eq 0 ]
+  [[ $output == *"2 file(s) the agent had sent came along"* ]]
+  run jq -r 'select(.toolUseResult) | .toolUseResult.attachments[0].file_uuid' "$dst"/*.jsonl
+  [ "$(cat "$CURL_STUB_ACCOUNTS/tok-new/${lines[0]}")" = same ]
+  [ "$(cat "$CURL_STUB_ACCOUNTS/tok-new/${lines[1]}")" = as-sent ]
+  run grep -c "files/$OLD_FILE/content" "$CURL_STUB_LOG"
+  [ "$output" = 0 ]
+}
+
+@test "a sent file that cannot be brought keeps its id and is named, and the transfer goes on" {
+  accounts
+  sent_row "$old" "$OLD_FILE" /gone/lost.png >> "$src/$old.jsonl"
+  run "$REPO/bin/ct-profile" transfer "$HOME/dev/agent-alpha" acme
+  [ "$status" -eq 0 ]
+  [[ $output == *"1 file(s) the agent had sent did not"*"/gone/lost.png (not downloaded: "*"404)"* ]]
+  [[ $output == *"transferred from"*"to acme and started"* ]]
+  grep -q "\"file_uuid\":\"$OLD_FILE\"" "$dst"/*.jsonl
+}
+
+@test "a new account that takes no upload, or no time left, keeps the ids and does not fail the transfer" {
+  accounts
+  echo png > "$CURL_STUB_ACCOUNTS/tok-old/$OLD_FILE"
+  sent_row "$old" "$OLD_FILE" /gone/a.png >> "$src/$old.jsonl"
+  rm -r "$CURL_STUB_ACCOUNTS/tok-new"
+  run "$REPO/bin/ct-profile" transfer "$HOME/dev/agent-alpha" acme
+  [ "$status" -eq 0 ]
+  [[ $output == *"/gone/a.png (not uploaded: "*"401)"* ]]
+  grep -q "\"file_uuid\":\"$OLD_FILE\"" "$dst"/*.jsonl
+  "$REPO/bin/ct-profile" new other; signed_in other; : > "$CURL_STUB_LOG"
+  CT_TRANSFER_FILES_WAIT=0 run "$REPO/bin/ct-profile" transfer "$HOME/dev/agent-alpha" other
+  [ "$status" -eq 0 ]
+  [[ $output == *"/gone/a.png (no time left"* ]]
+  [ ! -s "$CURL_STUB_LOG" ]
+}
+
+@test "a transfer to a gateway leaves the sent files alone: it has no account to store them in" {
+  accounts
+  gateway gw
+  sent_row "$old" "$OLD_FILE" /gone/a.png >> "$src/$old.jsonl"
+  run "$REPO/bin/ct-profile" transfer "$HOME/dev/agent-alpha" gw
+  [ "$status" -eq 0 ]
+  [[ $output != *"file(s)"* ]]
+  [ ! -e "$CURL_STUB_LOG" ]
+  grep -q "$OLD_FILE" "$P/gw/claude/projects/$key/$old.jsonl"
+}
+
 @test "transfer takes a workspace by its bare name, under the root" {
   gateway acme
   key="$(printf '%s' "$HOME/dev/agent-alpha" | tr -c 'A-Za-z0-9' '-')"

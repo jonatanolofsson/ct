@@ -7,10 +7,31 @@
 #                           (counted in CURL_STUB_COUNT, a file)
 #   CURL_STUB_BODY          health response body (default: a healthy server)
 #   CURL_STUB_SESSIONS      body for GET /session (default: [])
+#   CURL_STUB_ACCOUNTS      directory: the claude.ai file storage of each login, as
+#                           <token>/<file id>; an upload gets
+#                           a new id there, and its form field goes to <token>.forms/<id>
 echo "curl $*" >> "${CURL_STUB_LOG:-/dev/null}"
 refuse() { echo "curl: (7) Failed to connect to 127.0.0.1" >&2; exit 7; }
 [ -n "${CURL_STUB_FAIL:-}" ] && refuse
 case "$*" in
+  *https://api.anthropic.com/api/oauth/*)
+    tok="$(sed -n 's/^header = "Authorization: Bearer \(.*\)"$/\1/p')"
+    store="${CURL_STUB_ACCOUNTS:?}/$tok"; out=""; form=""
+    while [ $# -gt 1 ]; do
+      case "$1" in -o) out="$2"; shift ;; -F) form="$2"; shift ;; esac
+      shift
+    done
+    if [ -z "$tok" ] || [ ! -d "$store" ]; then echo "curl: (22) The requested URL returned error: 401" >&2; exit 22; fi
+    case "$1" in
+      */file_upload)
+        id="$(printf 'eeeeeeee-0000-0000-0000-%012d' "$(find "$store" -type f | wc -l)")"
+        src="${form#file=@\"}"; cp "${src%%\"*}" "$store/$id"; mkdir -p "$store.forms"; echo "$form" > "$store.forms/$id"
+        printf '{"success":true,"file_uuid":"%s"}' "$id" > "$out" ;;
+      */files/*/content)
+        id="${1%/content}"; id="${id##*/}"
+        if [ ! -f "$store/$id" ]; then echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; fi
+        cp "$store/$id" "$out" ;;
+    esac ;;
   */global/health*)
     if [ -n "${CURL_STUB_HEALTH_FAILS:-}" ]; then
       count_file="${CURL_STUB_COUNT:?CURL_STUB_HEALTH_FAILS needs CURL_STUB_COUNT}"
