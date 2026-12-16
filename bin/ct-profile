@@ -14,6 +14,11 @@
 #                                      workspace at the profile (its other
 #                                      logins pinned where they were), start it
 #                                      again
+#   ct-profile trim <conversation .jsonl>
+#                                      shorten a long conversation for Remote
+#                                      Control: a copy under a new id (printed),
+#                                      the original kept; ct runs it before it
+#                                      resumes one of CT_TRIM_AT (90000) lines
 #
 # A profile is <root>/.profiles/<name>/ (docs/workspace-conventions.md); a
 # workspace naming it in its .envrc gets CLAUDE_CONFIG_DIR=<profile>/claude.
@@ -128,6 +133,10 @@ copy_conversations() { # workspace-dir profile org (empty: a plain copy)
     fi
     bring_sent_files "$root/.profiles/$name/claude" "${copies[@]}" || true   # never a reason to fail a transfer
     lines="$(wc -l < "$to/$new.jsonl")"
+    if (( lines >= rc_scan_lines )) && cut_at_boundary "$to/$new.jsonl"; then
+      echo "ct-profile: $new had $lines lines; kept what follows its newest compaction, which is what Claude Code carries on from (the original keeps the turns before it)" >&2
+      lines="$(wc -l < "$to/$new.jsonl")"
+    fi
     if (( lines >= rc_scan_lines )); then
       # Last resort: the file-history rows, /rewind's checkpoints of edited
       # files. Claude Code leaves them out of its own copies too; the
@@ -174,7 +183,23 @@ own_copy() { # src dst old-id new-id: one transcript, rewritten for the profile'
     | sed -e "$(upload_paths "$3" "$4" "$name")" -e "s/$3/$4/g" \
           -e "s/\"attachment\":{\"type\":\"credential_org\",\"organizationUuid\":\"[0-9a-f-]*\"/\"attachment\":{\"type\":\"credential_org\",\"organizationUuid\":\"$org\"/g" \
           -e "s/\"preCompactOrganizations\":\[[^]]*\]/\"preCompactOrganizations\":[\"$org\"]/g" \
-    | tac | awk -v gone="^(${left_out})\$" -v lw="^(${last_wins})\$" '
+    | keep_rows > "$2" || true
+  chmod --reference="$1" "$2"
+  touch -r "$1" "$2"   # ct resumes the newest transcript: keep their order
+}
+
+# The same copy for the same account (trim): only the id changes. The Remote
+# Control rows go too, so the resume opens a new remote session and back-fills
+# it; the old one was opened over the limit, and stays empty.
+same_copy() { # src dst old-id new-id
+  grep -Ev '^\{"type":"(bridge-session|history-suppression|session-owner)"' "$1" \
+    | sed -e "s/$3/$4/g" | keep_rows > "$2" || true
+  chmod --reference="$1" "$2"
+  touch -r "$1" "$2"
+}
+
+keep_rows() { # stdin -> stdout: the rows Claude Code itself keeps in a copy (above)
+  tac | awk -v gone="^(${left_out})\$" -v lw="^(${last_wins})\$" '
         # Newest first (tac): the first of a kind seen is the one to keep.
         !match($0, /^[{]"type":"[^"]*"/) { print; next }
         { t = substr($0, 10, RLENGTH - 10) }
@@ -187,9 +212,33 @@ own_copy() { # src dst old-id new-id: one transcript, rewritten for the profile'
           if (match($0, "\"" f "\":\"[^\"]*\"") && seen[t, substr($0, RSTART, RLENGTH)]++) next
         }
         t == "attribution-snapshot" && attribution++ { next }
-        { print }' | tac > "$2" || true
-  chmod --reference="$1" "$2"
-  touch -r "$1" "$2"   # ct resumes the newest transcript: keep their order
+        { print }' | tac
+}
+
+# A conversation that is long with real turns stays long after keep_rows: a
+# working agent writes 100 000 lines of messages in a couple of weeks. Claude
+# Code compacts it as it goes, but a compaction only appends its summary: the
+# rows before it stay in the file, and the scan counts them. What Claude Code
+# loads to carry on is the newest compact_boundary, the summary after it, the
+# messages the compaction preserved (compactMetadata.preservedMessages, which
+# sit before the boundary) and everything after; the back-fill shows the last
+# 200 events of that. So a copy still too long keeps that, plus the newest of
+# the rows above (title, name, mode, the model's request), and leaves out the
+# turns before the compaction: local scroll-back and /rewind to before it. The
+# original keeps them. Returns 1, changing nothing, when the transcript has no
+# compaction in its main thread.
+cut_at_boundary() { # transcript, in place
+  local f="$1" b ids
+  b="$(grep -n '"isSidechain":false,"type":"system","subtype":"compact_boundary"' "$f" | tail -1 | cut -d: -f1)" || true
+  [[ -n $b ]] || return 1
+  ids="$(sed -n "${b}p" "$f" | jq -r '.compactMetadata.preservedMessages.allUuids // [] | join(" ")' 2>/dev/null)" || ids=""
+  awk -v b="$b" -v ids="$ids" -v lw="^(${last_wins}|api-request|attribution-snapshot)\$" '
+    BEGIN { n = split(ids, a, " "); for (i = 1; i <= n; i++) keep["\"uuid\":\"" a[i] "\""] = 1 }
+    NR >= b { print; next }
+    match($0, /^[{]"type":"[^"]*"/) && substr($0, 10, RLENGTH - 10) ~ lw { print; next }
+    { for (k in keep) if (index($0, k)) { print; next } }' "$f" > "$f.ct-tmp" || true
+  touch -r "$f" "$f.ct-tmp"
+  mv "$f.ct-tmp" "$f"
 }
 
 # Pinned sessions (ct CT_SESSION_ID + CT_NAME), one record each:
@@ -591,6 +640,52 @@ report_sent_files() {
 has_transcripts() { local f; for f in "$1"/*.jsonl; do [[ -e $f ]] && return 0; done; return 1; }
 ws_key() { printf '%s' "${1##*/}" | tr -c 'A-Za-z0-9_-' '-'; }   # as ct-autostart names sessions
 
+# trim: shorten one conversation in place of a move, for ct to resume. A
+# transfer trims its copy, but the conversation goes on growing after it, and a
+# resume opens a new remote session that it back-fills only if the transcript
+# is under the scan's limit. ct calls this before it resumes a conversation of
+# CT_TRIM_AT lines or more (bin/ct), with the agent stopped: it is how a long
+# conversation comes back on Remote Control with its history, at every start
+# and not only at a move. The copy is the same account's (same_copy), under a
+# new id, cut at its newest compaction if keep_rows is not enough; the
+# original is kept beside it as <id>.jsonl.pre-trim-<time>, where ct no longer
+# picks it. Prints the new id; exit 2 refused.
+trim() { # transcript
+  local f="${1:-}" dir id cfg new lines was at="${CT_TRIM_AT:-90000}"
+  [[ $# -eq 1 && -f $f && $f == *.jsonl ]] || die "usage: ct-profile trim <conversation .jsonl>"
+  dir="$(cd "$(dirname "$f")" && pwd)"; id="$(basename "$f" .jsonl)"
+  cfg="$(cd "$dir/../.." && pwd)"   # <config>/projects/<key>/<id>.jsonl
+  [[ $id =~ ^[0-9a-f-]{36}$ && ${dir%/*} == "$cfg/projects" ]] || die "$f is not a conversation in a Claude config's projects/"
+  new="$(new_id)"; was="$(wc -l < "$f")"
+  same_copy "$f" "$dir/$new.jsonl" "$id" "$new"
+  lines="$(wc -l < "$dir/$new.jsonl")"
+  if (( lines >= at )) && cut_at_boundary "$dir/$new.jsonl"; then
+    lines="$(wc -l < "$dir/$new.jsonl")"
+  fi
+  if (( lines >= rc_scan_lines )); then
+    grep -Ev '^\{"type":"file-history-(snapshot|delta)"' "$dir/$new.jsonl" > "$dir/$new.jsonl.ct-tmp" || true
+    touch -r "$dir/$new.jsonl" "$dir/$new.jsonl.ct-tmp"
+    mv "$dir/$new.jsonl.ct-tmp" "$dir/$new.jsonl"
+    echo "ct-profile: left out $new's file checkpoints to stay under Remote Control's scan, so /rewind cannot restore files edited before now" >&2
+    lines="$(wc -l < "$dir/$new.jsonl")"
+  fi
+  # Its subagents' transcripts name the parent's id; its checkpoints and the
+  # files the person attached live under it, and the transcript names those by
+  # a path with the id in it, which same_copy has already rewritten.
+  if [[ -d $dir/$id ]]; then
+    cp -a "$dir/$id" "$dir/$new"
+    find "$dir/$new" -name '*.jsonl' -exec sed -i "s/$id/$new/g" {} +
+  fi
+  if [[ -d $cfg/file-history/$id ]]; then mkdir -p "$cfg/file-history/$new"; cp -a "$cfg/file-history/$id/." "$cfg/file-history/$new/"; fi
+  if [[ -d $cfg/uploads/$id ]]; then mkdir -p "$cfg/uploads/$new"; cp -a "$cfg/uploads/$id/." "$cfg/uploads/$new/"; fi
+  mv "$f" "$f.pre-trim-$(date -u +%Y%m%dT%H%M%S)"
+  echo "ct-profile: $id had $was lines; carrying on as $new, $lines lines (the original is kept as $id.jsonl.pre-trim-*)" >&2
+  if (( lines >= rc_scan_lines )); then
+    echo "ct-profile: $new still has $lines lines; Remote Control will show it without its history (it scans at most $rc_scan_lines)" >&2
+  fi
+  echo "$new"
+}
+
 new_id() {
   if [[ -r /proc/sys/kernel/random/uuid ]]; then cat /proc/sys/kernel/random/uuid
   else uuidgen | tr '[:upper:]' '[:lower:]'; fi
@@ -599,6 +694,7 @@ new_id() {
 case "${1:-}" in
   new)      shift; [[ $# -ge 1 && $# -le 2 ]] || die "usage: ct-profile new <name> [subscription|gateway]"; new_profile "$@" ;;
   transfer) shift; transfer "$@" ;;
+  trim)     shift; trim "$@" ;;
   -h|--help|help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
-  *) die "usage: ct-profile new <name> [subscription|gateway] | transfer <workspace> <profile>" ;;
+  *) die "usage: ct-profile new <name> [subscription|gateway] | transfer <workspace> <profile> | trim <conversation .jsonl>" ;;
 esac

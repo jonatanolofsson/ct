@@ -314,6 +314,99 @@ owned_transcript() { # dir id: a conversation that also names its old account an
   [ "$(wc -l < "$f")" -eq 60000 ]
 }
 
+@test "a relinking transfer of a transcript still too long keeps what follows its newest compaction, before it drops checkpoints" {
+  "$REPO/bin/ct-profile" new acme
+  signed_in acme
+  key="$(printf '%s' "$HOME/dev/agent-alpha" | tr -c 'A-Za-z0-9' '-')"
+  d="$HOME/.claude/projects/$key"; id=11111111-1111-1111-1111-111111111111
+  mkdir -p "$d"
+  {
+    yes '{"parentUuid":"x","isSidechain":false,"type":"user","uuid":"old","message":"x","sessionId":"'"$id"'"}' | head -110000
+    echo '{"parentUuid":"x","isSidechain":false,"type":"assistant","uuid":"kept-1","sessionId":"'"$id"'"}'
+    echo '{"parentUuid":null,"logicalParentUuid":"kept-1","isSidechain":false,"type":"system","subtype":"compact_boundary","uuid":"b1","compactMetadata":{"preCompactOrganizations":["'"$OLD_ORG"'"],"preservedMessages":{"allUuids":["kept-1"]}},"sessionId":"'"$id"'"}'
+    echo '{"parentUuid":"b1","isSidechain":false,"type":"user","uuid":"s1","isCompactSummary":true,"sessionId":"'"$id"'"}'
+    echo '{"parentUuid":"s1","isSidechain":false,"type":"assistant","uuid":"a1","sessionId":"'"$id"'"}'
+    echo '{"type":"file-history-snapshot","messageId":"a1","snapshot":{}}'
+  } > "$d/$id.jsonl"
+  run "$REPO/bin/ct-profile" transfer "$HOME/dev/agent-alpha" acme
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"newest compaction"* ]]
+  [[ "$output" != *"file checkpoints"* && "$output" != *"without its history"* ]]
+  f="$(ls "$P/acme/claude/projects/$key"/*.jsonl)"
+  [ "$(wc -l < "$f")" -eq 5 ]
+  jq -e -s 'map(.uuid // empty) == ["kept-1", "b1", "s1", "a1"]
+    and (map(select(.subtype == "compact_boundary"))[0].compactMetadata.preCompactOrganizations == ["'"$NEW_ORG"'"])' "$f"
+  [ "$(wc -l < "$d/$id.jsonl")" -eq 110005 ]   # the original keeps every turn
+}
+
+# A conversation in the machine's ~/.claude with two compactions, the newest
+# preserving one message before it, and the rows a long one gathers.
+compacted_transcript() { # dir id
+  mkdir -p "$1"
+  {
+    echo '{"type":"session-owner","accountUuid":"acct","organizationUuid":"org","sessionId":"'"$2"'"}'
+    echo '{"type":"bridge-session","sessionId":"'"$2"'","bridgeSessionId":"cse_old"}'
+    echo '{"parentUuid":null,"isSidechain":false,"type":"user","uuid":"m1","sessionId":"'"$2"'"}'
+    echo '{"parentUuid":null,"logicalParentUuid":"m1","isSidechain":false,"type":"system","subtype":"compact_boundary","uuid":"b0","compactMetadata":{}}'
+    echo '{"parentUuid":"b0","isSidechain":false,"type":"user","uuid":"m2","sessionId":"'"$2"'"}'
+    echo '{"parentUuid":"m2","isSidechain":false,"type":"assistant","uuid":"p1","sessionId":"'"$2"'"}'
+    echo '{"type":"custom-title","customTitle":"alpha","sessionId":"'"$2"'"}'
+    echo '{"type":"api-request","querySource":"repl_main_thread","params":{"model":"model-1"},"sessionId":"'"$2"'"}'
+    echo '{"type":"file-history-snapshot","messageId":"m2","snapshot":{}}'
+    echo '{"parentUuid":"p1","isSidechain":false,"type":"user","uuid":"m3","message":"quotes \"isSidechain\":false","sessionId":"'"$2"'"}'
+    echo '{"parentUuid":null,"logicalParentUuid":"m3","isSidechain":false,"type":"system","subtype":"compact_boundary","uuid":"b1","compactMetadata":{"preservedMessages":{"allUuids":["p1"]}}}'
+    echo '{"parentUuid":"b1","isSidechain":false,"type":"user","uuid":"s1","isCompactSummary":true,"sessionId":"'"$2"'"}'
+    echo '{"parentUuid":"s1","isSidechain":false,"type":"assistant","uuid":"a1","message":"see '"$HOME"'/.claude/uploads/'"$2"'/doc.pdf","sessionId":"'"$2"'"}'
+    echo '{"type":"custom-title","customTitle":"alpha","sessionId":"'"$2"'"}'
+    echo '{"type":"api-request","querySource":"repl_main_thread","params":{"model":"model-2"},"sessionId":"'"$2"'"}'
+    echo '{"type":"queue-operation","operation":"enqueue","sessionId":"'"$2"'"}'
+  } > "$1/$2.jsonl"
+}
+
+@test "trim keeps what follows the newest compaction, what it preserved and the newest per-turn rows; the original stays" {
+  key="$(printf '%s' "$HOME/dev/agent-alpha" | tr -c 'A-Za-z0-9' '-')"
+  d="$HOME/.claude/projects/$key"; id=11111111-1111-1111-1111-111111111111
+  compacted_transcript "$d" "$id"
+  mkdir -p "$d/$id/subagents" "$HOME/.claude/file-history/$id" "$HOME/.claude/uploads/$id"
+  echo '{"type":"user","sessionId":"'"$id"'"}' > "$d/$id/subagents/agent-1.jsonl"
+  echo v1 > "$HOME/.claude/file-history/$id/x@v1"; echo pdf > "$HOME/.claude/uploads/$id/doc.pdf"
+  run env CT_TRIM_AT=5 "$REPO/bin/ct-profile" trim "$d/$id.jsonl"
+  [ "$status" -eq 0 ]
+  new="${lines[-1]}"
+  [[ $new =~ ^[0-9a-f-]{36}$ && $new != "$id" ]]
+  [[ "$output" == *"$id had 16 lines; carrying on as $new"* ]]
+  [ ! -e "$d/$id.jsonl" ]
+  ls "$d/$id.jsonl.pre-trim-"*
+  [ "$(wc -l < "$d/$id.jsonl.pre-trim-"*)" -eq 16 ]
+  f="$d/$new.jsonl"
+  jq -e -s --arg new "$new" 'map(.uuid // empty) == ["p1", "b1", "s1", "a1"]
+    and (map(select(.type == "custom-title")) | length == 1)
+    and (map(select(.type == "api-request")) | length == 1 and .[0].params.model == "model-2")
+    and (map(select(.type == "bridge-session" or .type == "session-owner" or .type == "queue-operation" or .type == "file-history-snapshot")) | length == 0)
+    and all(.[]; (.sessionId // $new) == $new)' "$f"
+  grep -q "uploads/$new/doc.pdf" "$f"
+  grep -q "\"sessionId\":\"$new\"" "$d/$new/subagents/agent-1.jsonl"
+  [ -f "$HOME/.claude/file-history/$new/x@v1" ] && [ -f "$HOME/.claude/uploads/$new/doc.pdf" ]
+}
+
+@test "trim under its limit keeps every turn, only the rows Claude Code drops go" {
+  key="$(printf '%s' "$HOME/dev/agent-alpha" | tr -c 'A-Za-z0-9' '-')"
+  d="$HOME/.claude/projects/$key"; id=11111111-1111-1111-1111-111111111111
+  compacted_transcript "$d" "$id"
+  run "$REPO/bin/ct-profile" trim "$d/$id.jsonl"
+  [ "$status" -eq 0 ]
+  jq -e -s 'map(.uuid // empty) == ["m1", "b0", "m2", "p1", "m3", "b1", "s1", "a1"]
+    and (map(select(.type == "file-history-snapshot")) | length == 1)' "$d/${lines[-1]}.jsonl"
+}
+
+@test "trim refuses what is not a conversation in a Claude config" {
+  mkdir -p "$BATS_TEST_TMPDIR/x"; echo '{}' > "$BATS_TEST_TMPDIR/x/notes.jsonl"
+  run "$REPO/bin/ct-profile" trim "$BATS_TEST_TMPDIR/x/notes.jsonl"
+  [ "$status" -eq 2 ]
+  run "$REPO/bin/ct-profile" trim
+  [ "$status" -eq 2 ]
+}
+
 @test "a relinking transfer warns when a transcript is still too long for Remote Control's scan" {
   "$REPO/bin/ct-profile" new acme
   signed_in acme

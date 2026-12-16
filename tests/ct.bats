@@ -127,6 +127,28 @@ mkts() { # workspace, session-id, lines
   grep -q -- '--resume new-2222' "$TMUX_STUB_LOG"
 }
 
+@test "a conversation of CT_TRIM_AT lines or more is resumed from a shorter copy, the original kept" {
+  id=11111111-2222-3333-4444-555555555555
+  key="$HOME/.claude/projects/$(printf '%s' "$HOME/dev/agent-alpha" | tr -c 'A-Za-z0-9' '-')"
+  mkts "$HOME/dev/agent-alpha" "$id" 60
+  ( cd "$HOME/dev/agent-alpha" && CT_TRIM_AT=55 "$REPO/bin/ct" )
+  new="$(basename "$(ls "$key"/*.jsonl)" .jsonl)"
+  [[ $new != "$id" ]]
+  grep -q -- "--resume $new" "$TMUX_STUB_LOG"
+  ! grep -q -- "--resume $id" "$TMUX_STUB_LOG"
+  ls "$key/$id.jsonl.pre-trim-"*
+}
+
+@test "under CT_TRIM_AT, or with it 0, the conversation is resumed as it is" {
+  id=11111111-2222-3333-4444-555555555555
+  mkts "$HOME/dev/agent-alpha" "$id" 60
+  ( cd "$HOME/dev/agent-alpha" && "$REPO/bin/ct" )
+  grep -q -- "--resume $id" "$TMUX_STUB_LOG"
+  : > "$TMUX_STUB_LOG"; : > "$TMUX_STUB_SESSIONS"
+  ( cd "$HOME/dev/agent-alpha" && CT_TRIM_AT=0 "$REPO/bin/ct" )
+  grep -q -- "--resume $id" "$TMUX_STUB_LOG"
+}
+
 @test "CT_FRESH=1 starts a new conversation despite a transcript" {
   mkts "$HOME/dev/agent-alpha" "aaaaaaaa-1111" 200
   ( cd "$HOME/dev/agent-alpha" && CT_FRESH=1 "$REPO/bin/ct" )
