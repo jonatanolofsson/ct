@@ -239,10 +239,17 @@ withheld, with no message saying so. Most of the length is bookkeeping, and reli
 itself leaves out of a transcript it copies, never a message: the per-request records and queue operations, which
 it ignores on load (all but the newest request of the main thread, which ct reads to resume on the same model and
 effort), and all but the newest of the rows it writes again on every turn (the title, the agent name, the mode, the
-last prompt). One conversation of 16 000 lines became 9 000, its messages byte for byte the same. If a copy is
-still over the limit, the transfer leaves out its file checkpoints too, and says so: `/rewind` then cannot restore
-files edited before the transfer. If even that is not enough, it says so as well. The back-fill itself is capped by
-Claude Code at the last 200 events.
+last prompt). One conversation of 16 000 lines became 9 000, its messages byte for byte the same. A conversation
+long with real turns stays long, though: compacting it only appends a summary, and the turns before it stay in the
+file. So a copy still over the limit keeps what Claude Code carries on from, the newest compaction, the messages it
+preserved and everything after, and the original keeps the turns before it. If even that is not enough, the
+transfer leaves out its file checkpoints too, and says so: `/rewind` then cannot restore files edited before the
+transfer. The back-fill itself is capped by Claude Code at the last 200 events.
+
+**ct does the same at every start, not only at a move.** A conversation goes on growing after a transfer, and each
+resume opens a new remote session. So before ct resumes a conversation of `CT_TRIM_AT` lines or more (90 000 by
+default, `0` never), it resumes a shorter copy under a new id (`ct-profile trim`), and keeps the original beside it
+as `<id>.jsonl.pre-trim-<time>`. A pinned session (`CT_SESSION_ID`) is resumed as it is.
 
 **Files the agent sent you come along.** A file sent with `SendUserFile` is stored in the claude.ai account that
 was signed in, and another account cannot open it: the new remote session would say "Image unavailable". So a

@@ -63,6 +63,9 @@ Environment:
   CT_FRESH=1                 a new conversation instead of resuming the last one
   CT_KEEP_MODE=1             resume in the mode the conversation was left in
   CT_KEEP_MODEL=1            leave model and effort to the agent on resume
+  CT_TRIM_AT=<lines>         resume a conversation this long (default 90000; 0
+                             never) from a shorter copy, so Remote Control shows
+                             its history (ct-profile trim)
   CT_SESSION_ID + CT_NAME    pin one conversation by id under a name (claude only),
                              run from the directory it was started in
   CT_AGENT_FORGET=1          stop autostarting CT_AGENT in this workspace
@@ -677,6 +680,22 @@ if [[ -n $pinned ]]; then
   sid="$pinned"
 elif ((resuming == 0)) && [[ -z "${CT_FRESH:-}" ]]; then
   sid="$(own_pin "$workspace")" || sid="$(ct_pick_session "$workspace")" || sid=""
+fi
+# A conversation of CT_TRIM_AT lines or more (90000; 0 never) is resumed from
+# a shorter copy (ct-profile trim): a resume opens a new Remote Control session,
+# and Claude Code back-fills its history only from a transcript under 100 000
+# lines. Over that it comes up empty and nameless, at every start, while the
+# conversation itself goes on growing. Not a pinned one: its record names the
+# id. Should the trim fail, the conversation is resumed as it is.
+trim_at="${CT_TRIM_AT:-90000}"
+if [[ -n $sid && -z $pinned && $agent == claude && $trim_at =~ ^[0-9]+$ ]] && ((trim_at > 0)) &&
+   (( $(wc -l < "$(transcripts "$workspace")/$sid.jsonl") >= trim_at )); then
+  if trimmed="$("$(dirname "$(readlink -f "$0")")/ct-profile" trim "$(transcripts "$workspace")/$sid.jsonl")" &&
+     [[ -f "$(transcripts "$workspace")/$trimmed.jsonl" ]]; then
+    sid="$trimmed"
+  else
+    echo "ct: could not shorten $sid for Remote Control; resuming it as it is" >&2
+  fi
 fi
 if [[ -n $sid ]]; then
   cmd+=" --resume $(printf '%q' "$sid")"
