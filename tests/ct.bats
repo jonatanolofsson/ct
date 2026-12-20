@@ -943,15 +943,17 @@ trusted() { # config file, dirs...: what Claude writes once a person trusted the
 trusts() { jq -r '.projects | to_entries[] | select(.value.hasTrustDialogAccepted) | .key' "$1" | sort | tr '\n' ' '; }
 added() { grep -o -- '--add-dir=[^ ]*' "$TMUX_STUB_LOG" | sed 's/.*=//' | tr '\n' ' '; }
 
-@test "every first-level directory is added, the workspace's own repo first" {
+@test "every first-level directory but a linked worktree is added, the workspace's own repo first" {
   local ws="$HOME/dev/team-stones"
-  mkdir -p "$ws"/{alpha,stones,tools}/.git "$ws/notes" "$ws/a-worktree" "$ws/.scratch/upstream/.git"
-  echo "gitdir: $ws/tools/.git/worktrees/a" > "$ws/a-worktree/.git"
+  mkdir -p "$ws"/{alpha,stones,tools}/.git "$ws"/{notes,here,elsewhere,split} "$ws/.scratch/upstream/.git"
+  echo "gitdir: $ws/tools/.git/worktrees/here" > "$ws/here/.git"
+  echo "gitdir: $HOME/elsewhere/big/.git/worktrees/elsewhere" > "$ws/elsewhere/.git"
+  echo "gitdir: $HOME/gitdirs/split" > "$ws/split/.git"     # a .git file, but no worktree
   trusted "$HOME/.claude.json" "$ws"
   run run_ct "$ws"
   [ "$status" -eq 0 ]
-  [ "$(added)" = "$ws/stones $ws/alpha $ws/tools $ws/a-worktree $ws/notes " ]
-  [[ $output == *"of: stones alpha tools a-worktree notes "* ]]
+  [ "$(added)" = "$ws/stones $ws/alpha $ws/notes $ws/split $ws/tools " ]
+  [[ $output == *"of: stones alpha notes split tools "* ]]
 }
 
 @test "the repos of a trusted workspace are trusted with it, and the rest of the config is kept" {
@@ -978,21 +980,12 @@ added() { grep -o -- '--add-dir=[^ ]*' "$TMUX_STUB_LOG" | sed 's/.*=//' | tr '\n
   [ "$(added)" = "$ws/repo-x " ]
 }
 
-@test "nothing that Claude would stop and ask about is added" {
+@test "in a workspace that is not trusted yet, nothing is added or trusted" {
   local ws="$HOME/dev/agent-alpha"
-  mkdir -p "$ws/repo-x/.git" "$ws/wt" "$ws/foreign"
-  echo "gitdir: $ws/repo-x/.git/worktrees/wt" > "$ws/wt/.git"
-  echo "gitdir: $HOME/elsewhere/big/.git/worktrees/foreign" > "$ws/foreign/.git"
-  run run_ct "$ws"                               # the workspace itself is not trusted yet
+  mkdir -p "$ws/repo-x/.git"
+  run run_ct "$ws"
   [ "$status" -eq 0 ]; [ -z "$(added)" ]; [ ! -e "$HOME/.claude.json" ]
   [[ $output == *"is not trusted"* ]]
-
-  : > "$TMUX_STUB_SESSIONS"
-  trusted "$HOME/.claude.json" "$ws"
-  run run_ct "$ws"
-  [ "$(added)" = "$ws/repo-x $ws/wt " ]          # a worktree goes by its main checkout's trust
-  [ "$(trusts "$HOME/.claude.json")" = "$ws $ws/repo-x " ]
-  [[ $output == *"not loading the skills of: foreign "* ]]
 }
 
 @test "the caller's arguments stay whole behind the added directories" {
