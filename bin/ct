@@ -63,6 +63,8 @@ Environment:
   CT_FRESH=1                 a new conversation instead of resuming the last one
   CT_KEEP_MODE=1             resume in the mode the conversation was left in
   CT_KEEP_MODEL=1            leave model and effort to the agent on resume
+  CT_NO_REPO_SKILLS=1        don't load the skills, commands and subagents of the
+                             repos in the workspace (claude only)
   CT_TRIM_AT=<lines>         resume a conversation this long (default 90000; 0
                              never) from a shorter copy, so Remote Control shows
                              its history (ct-profile trim)
@@ -839,6 +841,79 @@ else
 fi
 ws_envrc_write
 ws_envrc_migrate
+
+# The repos' own skills, commands and subagents. Claude Code loads a project's
+# `.claude/skills`, `.claude/commands` and `.claude/agents` from the directory
+# it starts in and from those above it. ct starts it at the workspace root, one
+# level ABOVE the repos, so an agent was not offered its repo's skills at its
+# start, and later only by chance. (Measured 2026-12-20 on one machine: of 36
+# and 111 skill listings in two agents' conversations, none held a skill of the
+# repos they worked in, and both had done by hand, and differently, what a
+# skill was there to do.) `--add-dir` loads all three from a directory below
+# as well. So ct adds every first-level directory of the workspace, which is
+# where the repos are checked out, at every start.
+#
+# Not a linked worktree, which is another checkout of a repo already there.
+# Claude gives the list of skills 1% of the model's context and shortens the
+# descriptions to fit: with 6 directories holding the same 11 skills, the part
+# that says when to use a skill was cut off, and with 40 all but a few words.
+# One workspace had 42 worktrees.
+#
+# The order matters: where two repos have a skill of one name, the first gets
+# the plain name (`/req`) and the next a prefixed one (`/ruskin:req`). First
+# comes the repo the workspace is named after, then the rest by name.
+ws_dirs() { # workspace -> its first-level directories, one per line, in order
+  local d rank
+  for d in "$1"/*/; do
+    [[ -d $d ]] || continue
+    d="${d%/}"; rank=1
+    [[ -f $d/.git ]] && grep -q '^gitdir: .*/worktrees/' "$d/.git" && continue
+    [[ ${1##*/} == "${d##*/}" || ${1##*/} == *-"${d##*/}" ]] && rank=0
+    printf '%s %s\n' "$rank" "$d"
+  done | LC_ALL=C sort | cut -c3-
+}
+
+# Claude asks, at EVERY start, whether an added directory is trusted, unless its
+# config says so: trusting the workspace does not cover a git repository inside
+# it. An agent started detached would wait at that question with nobody there.
+# So where the person has trusted the workspace, ct records the same for the
+# repos checked out in it, and adds only directories that the config then shows
+# as trusted. (Checked on claude 2.1.353.)
+add_dirs() { # workspace -> the --add-dir arguments on stdout, what was done on stderr
+  local ws="$1" cfg d trusted said="" dirs=()
+  while IFS= read -r d; do dirs+=("$d"); done < <(ws_dirs "$ws")
+  ((${#dirs[@]})) || return 0
+  cfg="$(claude_dir "$ws")"
+  # ~/.claude keeps its state beside it, in ~/.claude.json; a CLAUDE_CONFIG_DIR inside it.
+  if [[ $cfg == "$HOME/.claude" ]]; then cfg="$HOME/.claude.json"; else cfg="$cfg/.claude.json"; fi
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "ct: not loading the repos' skills: jq is missing, and Claude would stop and ask about each repo" >&2; return 0
+  fi
+  if [[ $(jq -r --arg p "$ws" '.projects[$p].hasTrustDialogAccepted // false' "$cfg" 2>/dev/null) != true ]]; then
+    echo "ct: not loading the repos' skills yet: $ws is not trusted. Answer Claude's question; the next start loads them" >&2; return 0
+  fi
+  # Written only when an entry is missing: a running Claude saves this file too.
+  if jq -e '[$ARGS.positional[] as $k | .projects[$k].hasTrustDialogAccepted == true] | all | not' \
+       "$cfg" --args "${dirs[@]}" >/dev/null 2>&1; then
+    if jq 'reduce $ARGS.positional[] as $k (.; .projects[$k] = ((.projects[$k] // {}) + {hasTrustDialogAccepted: true}))' \
+         "$cfg" --args "${dirs[@]}" > "$cfg.ct-tmp"; then
+      chmod 600 "$cfg.ct-tmp"; mv "$cfg.ct-tmp" "$cfg"
+    else rm -f "$cfg.ct-tmp"; fi
+  fi
+  trusted=$'\n'"$(jq -r '.projects | to_entries[] | select(.value.hasTrustDialogAccepted == true) | .key' "$cfg" 2>/dev/null)"$'\n'
+  for d in "${dirs[@]}"; do
+    [[ $trusted == *$'\n'"$d"$'\n'* ]] || continue
+    # With the `=`: the flag takes a list, and without it swallows the wake
+    # message that ends the command line.
+    printf ' --add-dir=%q' "$d"
+    said+=" ${d##*/}"
+  done
+  [[ -z $said ]] || echo "ct: loading the skills, commands and subagents of:$said (CT_NO_REPO_SKILLS=1 leaves them out)" >&2
+}
+if ((in_root)) && [[ -z "${CT_NO_REPO_SKILLS:-}" ]]; then
+  cmd="claude$(add_dirs "$agent_ws")${cmd#claude}"
+fi
+
 cmd="$(ws_exec_prefix)$cmd"
 tmux new-session -d -s "$name" -c "$workspace" \
   -e "CT_WORKSPACE=$agent_ws" -e "WORKSPACE_ROOT=$agent_root" "$cmd"

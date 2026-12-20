@@ -276,7 +276,7 @@ stop_managed() {
 # Dialogs we can name, to make a warning say WHAT the session waits for. They
 # are not what decides health: listing every dialog is an endless chase (the
 # effort dialog has no footer this matches). See screen_problem.
-DIALOG_RE="${CT_AUTOSTART_DIALOG_RE:-Enter to confirm|Do you trust|New MCP server found}"
+DIALOG_RE="${CT_AUTOSTART_DIALOG_RE:-[Ee]nter to confirm|Do you trust|New MCP server found}"
 
 # A running session that isn't usable: its screen can't be read, is blank, or
 # shows something other than the input box. A process check says healthy in

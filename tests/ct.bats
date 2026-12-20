@@ -10,7 +10,7 @@ setup() {
   # Not the caller's ct settings: an agent started by ct-autostart has some set.
   # Nor its XDG_CONFIG_HOME: GitHub's runners set one, and ct reads wake.md from
   # it rather than from the test's $HOME.
-  unset XDG_CONFIG_HOME CT_KEEP_MODEL CT_AUTOSTART_GLOB CT_WORKSPACE_ROOT CT_FRESH CT_DETACH CT_AGENT CT_WAKE CT_WAKE_SINCE CT_WAKE_FILE CT_OPENCODE_WEB CT_OPENCODE_SERVER_PORT CT_OPENCODE_SERVER_WAIT CT_PROFILE CURL_STUB_FAIL CURL_STUB_HEALTH_FAILS CURL_STUB_SESSIONS DIRENV_STUB_BLOCKED
+  unset XDG_CONFIG_HOME CT_NO_REPO_SKILLS CT_KEEP_MODEL CT_AUTOSTART_GLOB CT_WORKSPACE_ROOT CT_FRESH CT_DETACH CT_AGENT CT_WAKE CT_WAKE_SINCE CT_WAKE_FILE CT_OPENCODE_WEB CT_OPENCODE_SERVER_PORT CT_OPENCODE_SERVER_WAIT CT_PROFILE CURL_STUB_FAIL CURL_STUB_HEALTH_FAILS CURL_STUB_SESSIONS DIRENV_STUB_BLOCKED
   export DIRENV_STUB_LOG="$BATS_TEST_TMPDIR/direnv.log"
   : > "$TMUX_STUB_LOG"; : > "$TMUX_STUB_SESSIONS"
   export HOME="$BATS_TEST_TMPDIR/home"
@@ -933,6 +933,76 @@ ran_on() { # workspace, session-id, querySource, model, effort: append one api-r
   ( cd "$HOME/dev/agent-alpha" && "$REPO/bin/ct" )
   resumed aaaaaaaa-1111-2222
   if grep -q -- '--model\|--effort' "$TMUX_STUB_LOG"; then echo "unexpected: $(cat "$TMUX_STUB_LOG")"; false; fi
+}
+
+trusted() { # config file, dirs...: what Claude writes once a person trusted them
+  local f="$1" k; shift
+  mkdir -p "$(dirname "$f")"; [[ -f $f ]] || echo '{"theme": "dark"}' > "$f"
+  for k in "$@"; do jq --arg k "$k" '.projects[$k] = {hasTrustDialogAccepted: true, lastCost: 7}' "$f" > "$f.t" && mv "$f.t" "$f"; done
+}
+trusts() { jq -r '.projects | to_entries[] | select(.value.hasTrustDialogAccepted) | .key' "$1" | sort | tr '\n' ' '; }
+added() { grep -o -- '--add-dir=[^ ]*' "$TMUX_STUB_LOG" | sed 's/.*=//' | tr '\n' ' '; }
+
+@test "every first-level directory but a linked worktree is added, the workspace's own repo first" {
+  local ws="$HOME/dev/team-stones"
+  mkdir -p "$ws"/{alpha,stones,tools}/.git "$ws"/{notes,here,elsewhere,split} "$ws/.scratch/upstream/.git"
+  echo "gitdir: $ws/tools/.git/worktrees/here" > "$ws/here/.git"
+  echo "gitdir: $HOME/elsewhere/big/.git/worktrees/elsewhere" > "$ws/elsewhere/.git"
+  echo "gitdir: $HOME/gitdirs/split" > "$ws/split/.git"     # a .git file, but no worktree
+  trusted "$HOME/.claude.json" "$ws"
+  run run_ct "$ws"
+  [ "$status" -eq 0 ]
+  [ "$(added)" = "$ws/stones $ws/alpha $ws/notes $ws/split $ws/tools " ]
+  [[ $output == *"of: stones alpha notes split tools "* ]]
+}
+
+@test "the repos of a trusted workspace are trusted with it, and the rest of the config is kept" {
+  local ws="$HOME/dev/agent-alpha" cfg="$HOME/.claude.json" before
+  mkdir -p "$ws/repo-x/.git"
+  trusted "$cfg" "$ws" /elsewhere/other
+  run_ct "$ws"
+  [ "$(trusts "$cfg")" = "/elsewhere/other $ws $ws/repo-x " ]
+  [ "$(jq -r '.theme, .projects["/elsewhere/other"].lastCost' "$cfg" | tr '\n' ' ')" = "dark 7 " ]
+  [ "$(stat -c %a "$cfg")" = 600 ]
+  before="$(stat -c %i "$cfg")"; : > "$TMUX_STUB_SESSIONS"
+  run_ct "$ws"                                   # nothing missing: the file is left alone
+  [ "$(stat -c %i "$cfg")" = "$before" ]
+  [ "$(added)" = "$ws/repo-x $ws/repo-x " ]
+}
+
+@test "the trust goes to the profile's config when the workspace has one" {
+  local ws="$HOME/dev/agent-alpha"
+  mkdir -p "$ws/repo-x/.git"; echo 'ct_profile=team' > "$ws/.envrc"
+  trusted "$HOME/dev/.profiles/team/claude/.claude.json" "$ws"
+  run_ct "$ws"
+  [ "$(trusts "$HOME/dev/.profiles/team/claude/.claude.json")" = "$ws $ws/repo-x " ]
+  [ ! -e "$HOME/.claude.json" ]
+  [ "$(added)" = "$ws/repo-x " ]
+}
+
+@test "in a workspace that is not trusted yet, nothing is added or trusted" {
+  local ws="$HOME/dev/agent-alpha"
+  mkdir -p "$ws/repo-x/.git"
+  run run_ct "$ws"
+  [ "$status" -eq 0 ]; [ -z "$(added)" ]; [ ! -e "$HOME/.claude.json" ]
+  [[ $output == *"is not trusted"* ]]
+}
+
+@test "the caller's arguments stay whole behind the added directories" {
+  local ws="$HOME/dev/agent-alpha"
+  trusted "$HOME/.claude.json" "$ws"
+  run_ct "$ws" --effort high "fix the gate"
+  grep -q -- "claude --add-dir=$ws/repo-x --name agent-alpha --effort high fix" "$TMUX_STUB_LOG"
+}
+
+@test "CT_NO_REPO_SKILLS, a workspace without directories and a directory under no root add nothing" {
+  mkdir -p "$HOME/elsewhere/repo"
+  trusted "$HOME/.claude.json" "$HOME/dev/agent-alpha" "$HOME/dev/agent-alpha-2" "$HOME/elsewhere"
+  ( cd "$HOME/dev/agent-alpha" && CT_NO_REPO_SKILLS=1 "$REPO/bin/ct" )
+  run_ct "$HOME/dev/agent-alpha-2"
+  run_ct "$HOME/elsewhere"
+  [ "$(grep -c new-session "$TMUX_STUB_LOG")" -eq 3 ]
+  [ -z "$(added)" ]
 }
 
 @test "ct --help prints ct's usage and starts no agent" {
