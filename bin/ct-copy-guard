@@ -1,0 +1,279 @@
+#!/usr/bin/env perl
+# ct-copy-guard — Claude Code PreToolUse hook (Bash):
+#   a `git worktree add` or `git clone` that makes another copy of a repository
+#   in a workspace that still holds a finished one is refused, and the refusal
+#   names the finished copy.
+#
+#   ct-copy-guard <workspace-root>      (install.sh registers it with CT_HOME)
+#
+# Agents make a copy for a piece of work and rarely take it away: one workspace
+# held 42 worktrees of a repository, 32 of them finished. Every copy costs disk
+# and a place in each search, and an old one hands out old instructions. The
+# rule "one clone per repository" was in front of them all; reading it was not
+# enough (2026-12-20).
+#
+# A copy is FINISHED when nothing in it is unsaved (`git status` is empty,
+# untracked files included) and everything in it is in main, judged by content
+# (`git cherry`), since a merge queue rebases what it lands. A copy that has had
+# no commit of its own looks the same on its first day, so it counts only once
+# nothing has happened in it for a day. A locked worktree never counts.
+#
+# What is looked at: the linked worktrees of the repository anywhere in the
+# workspace, and its clones in the workspace's first level. The clone that a
+# worktree is added to is the repository itself, never a copy to remove. A copy
+# made outside the workspace (a temporary folder) is not this guard's business.
+#
+# There are good reasons for a copy, so the refusal says how to go on:
+#
+#   CT_COPY_REASON="<why another copy is needed>" git worktree add …
+#
+# The reason is kept in <workspace-root>/.ct-copies.log, with the time, the
+# workspace and the command, where the person can read it.
+#
+# Doubt is never a refusal: a target or a repository it cannot read from the
+# command, no main to compare with, a git that fails or takes too long. Then it
+# says nothing, and Claude Code's normal flow decides. It never allows either.
+#
+# perl with core modules only, as ct-scratch-guard and for the same reason.
+use strict;
+use warnings;
+use JSON::PP;
+use Cwd qw(abs_path);
+use POSIX qw(strftime);
+use Text::ParseWords qw(shellwords);
+
+my $root = shift @ARGV;
+exit 0 unless defined $root && length $root;
+$root =~ s{/+$}{};
+$root = abs_path($root) // exit 0;
+
+my $raw = do { local $/; <STDIN> };
+my $in = eval { decode_json($raw // '') };
+exit 0 unless ref $in eq 'HASH';
+my $cmd = $in->{tool_input}{command} // '';
+exit 0 unless $cmd =~ /\bgit\b/ && $cmd =~ /\b(?:worktree|clone)\b/;
+
+# The hook has ten seconds. Looking through many copies of a large repository
+# can take longer, and then the command simply runs.
+$SIG{ALRM} = sub { exit 0 };
+alarm 8;
+
+# --- reading the command ------------------------------------------------------
+
+# What a heredoc holds is text (a commit message, a script to write), not a command.
+$cmd =~ s{<<-?\s*(['"]?)(\w+)\1([^\n]*)\n.*?\n[ \t]*\2(?=\n|$)}{$3}sg;
+
+sub segments {    # a command line -> its simple commands: split at ; & | ( ) and newlines outside quotes
+    my ($s) = @_;
+    my ($cur, @out) = ('');
+    while ($s =~ /\G(?:(\\.)|('[^']*')|("(?:[^"\\]|\\.)*")|(\$\([^()]*\))|([;&|()\n])|(.))/gcs) {
+        if (defined $5) { push @out, $cur; $cur = '' }
+        else { $cur .= $1 // $2 // $3 // $4 // $6 }
+    }
+    return (@out, $cur);
+}
+
+my %var = %ENV;
+$var{PWD} = $in->{cwd} // '';
+sub expand {    # the variables the command sets itself, and the environment's; undef for anything else
+    my ($w) = @_;
+    my $ok = 1;
+    for (1 .. 5) {
+        $w =~ s{\$\{(\w+):-([^{}]*)\}}{ length($var{$1} // '') ? $var{$1} : $2 }ge;
+        $w =~ s{\$\{(\w+)\#\#\*/\}}{ my $v = $var{$1}; defined $v ? ($v =~ s{.*/}{}r) : do { $ok = 0; '' } }ge;
+        $w =~ s{\$\{(\w+)%\.git\}}{ my $v = $var{$1}; defined $v ? ($v =~ s{\.git$}{}r) : do { $ok = 0; '' } }ge;
+        $w =~ s{\$(?:\{(\w+)\}|(\w+))}{ $var{$1 // $2} // do { $ok = 0; '' } }ge;
+    }
+    return $ok && $w !~ /[`\$]/ ? $w : undef;
+}
+
+sub known_start {    # a path with a part that cannot be read -> the directory above that part
+    my ($w) = @_;
+    $w =~ s/[`\$].*//s;
+    $w =~ s{[^/]*$}{};
+    return length $w ? $w : undef;
+}
+
+sub absolute {
+    my ($p, $from) = @_;
+    return undef unless defined $p && length $p;
+    $p =~ s{^~(?=/|$)}{$ENV{HOME} // ''}e;
+    $p = "$from/$p" unless $p =~ m{^/};
+    my @parts;
+    for (split m{/+}, $p) {
+        next if $_ eq '' || $_ eq '.';
+        if ($_ eq '..') { pop @parts } else { push @parts, $_ }
+    }
+    return '/' . join '/', @parts;
+}
+
+my $here = absolute($in->{cwd} // '', '/') // exit 0;
+my $reason;
+my @copies;    # what the command makes: { kind, repo (a directory) or url, target }
+for my $seg (segments($cmd)) {
+    my @w = grep { defined } shellwords($seg);
+    shift @w while @w && $w[0] =~ /^(?:do|then|else|if|while|until|!|\{|time|export)$/;
+    while (@w && $w[0] =~ /^(\w+)=(.*)$/s) {
+        my ($k, $v) = ($1, $2);
+        shift @w;
+        if ($k eq 'CT_COPY_REASON') { $reason = $v; next }
+        my $x = expand($v);
+        if (defined $x) { $var{$k} = $x } else { delete $var{$k} }
+    }
+    if (@w >= 2 && $w[0] eq 'cd') {
+        my $to = expand($w[1]);
+        $here = defined $to ? absolute($to, $here) : undef;
+        exit 0 unless defined $here;
+        next;
+    }
+    # what may stand in front of git
+    while (@w) {
+        if ($w[0] eq 'direnv' && ($w[1] // '') eq 'exec') { splice @w, 0, 3 }
+        elsif ($w[0] eq 'timeout') { shift @w; shift @w while @w && $w[0] =~ /^-/; shift @w }
+        elsif ($w[0] =~ /^(?:command|env|nice|exec)$/) {
+            shift @w;
+            while (@w && $w[0] =~ /^(?:-\S*|(\w+)=(.*))$/s) { $reason = $2 if ($1 // '') eq 'CT_COPY_REASON'; shift @w }
+        }
+        else { last }
+    }
+    next unless @w && $w[0] =~ m{^(?:.*/)?git$};
+    shift @w;
+    my $dir = $here;
+    while (@w && $w[0] =~ /^-/) {
+        my $o = shift @w;
+        if ($o eq '-C') { my $d = expand(shift(@w) // ''); $dir = defined $d ? absolute($d, $dir) : undef; last unless defined $dir }
+        elsif ($o =~ /^(?:-c|--git-dir|--work-tree|--namespace)$/) { shift @w }
+    }
+    next unless defined $dir && @w;
+    my $sub = shift @w;
+    if ($sub eq 'worktree') { next unless (shift(@w) // '') eq 'add' }
+    elsif ($sub ne 'clone') { next }
+    my $takes = $sub eq 'clone'
+        ? qr/^(?:-b|-o|-c|-j|-u|--branch|--origin|--reference|--reference-if-able|--depth|--config|--jobs|--upload-pack|--template|--filter|--separate-git-dir|--shallow-since|--shallow-exclude)$/
+        : qr/^(?:-b|-B|--reason)$/;
+    my @args;
+    while (@w) {
+        my $a = shift @w;
+        if ($a =~ $takes) { shift @w; next }
+        next if $a =~ /^-/;
+        last if $a =~ /^\d*[<>]/;    # a redirection
+        push @args, $a;
+    }
+    next unless @args;
+    if ($sub eq 'worktree') {
+        my $t = expand($args[0]) // known_start($args[0]) // next;
+        push @copies, { kind => 'worktree', repo => $dir, target => absolute($t, $dir) };
+    } else {
+        my $url = expand($args[0]) // next;
+        my $name = $url =~ s{/+$}{}r =~ s{\.git$}{}r =~ s{.*[/:]}{}r;
+        my $t = defined $args[1] ? (expand($args[1]) // known_start($args[1]) // next) : $name;
+        push @copies, { kind => 'clone', url => $url, target => absolute($t, $dir) };
+    }
+}
+exit 0 unless @copies;
+
+# --- looking at the copies there are --------------------------------------------
+
+sub git {    # (dir, args…) -> its output, or undef when it fails
+    my ($dir, @a) = @_;
+    my $pid = open(my $out, '-|') // return undef;
+    unless ($pid) {
+        open STDERR, '>', '/dev/null';
+        delete @ENV{qw(GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR)};
+        exec 'git', '--no-optional-locks', '-C', $dir, @a or POSIX::_exit(127);
+    }
+    local $/;
+    my $got = <$out> // '';
+    close $out;
+    return $? ? undef : $got;
+}
+
+sub name_of {    # a remote's address -> owner/repo, however it is written
+    my ($url) = @_;
+    return undef unless defined $url;
+    chomp $url;
+    return $url =~ m{([^/:]+/[^/:]+?)(?:\.git)?/*$} ? lc $1 : undef;
+}
+
+sub finished {    # a checkout -> true when nothing in it would be lost, and nothing is going on
+    my ($d) = @_;
+    my $dirty = git($d, 'status', '--porcelain');
+    return 0 if !defined $dirty || length $dirty;
+    my @main = split /\n/, git($d, 'for-each-ref', '--format=%(refname)', 'refs/remotes/*/main', 'refs/remotes/*/master') // '';
+    my ($in_main, $landed) = (0, 0);
+    for my $m (@main) {
+        my $c = git($d, 'cherry', $m, 'HEAD') // next;
+        next if $c =~ /^\+/m;
+        $in_main = 1;
+        $landed = 1 if $c =~ /^-/m;
+    }
+    return 0 unless $in_main;
+    return 1 if $landed;
+    my $log = git($d, 'reflog', 'show', '--format=%gs', 'HEAD') // '';
+    return 1 if $log =~ /^(?:commit|cherry-pick|rebase|am)\b/m;
+    my $gitdir = git($d, 'rev-parse', '--absolute-git-dir') // return 0;
+    chomp $gitdir;
+    my ($last) = sort { $b <=> $a } map { (stat "$gitdir/$_")[9] // 0 } qw(HEAD index logs/HEAD);
+    return $last && time - $last > 86400;
+}
+
+sub shown {    # the branch of a checkout, for the message
+    my ($d) = @_;
+    my $b = git($d, 'symbolic-ref', '--short', '-q', 'HEAD') // '';
+    chomp $b;
+    return length $b ? "branch $b" : 'no branch';
+}
+
+for my $c (@copies) {
+    my ($ws) = ($c->{target} // '') =~ m{^\Q$root\E/([^/.][^/]*)(?:/|$)};
+    next unless defined $ws;
+    my $top = "$root/$ws";
+
+    # the workspace's own clones of the repository
+    my ($own, $want) = ('');
+    if ($c->{kind} eq 'worktree') {
+        my $common = git($c->{repo}, 'rev-parse', '--path-format=absolute', '--git-common-dir') // next;
+        chomp $common;
+        $own = $common =~ s{/\.git/?$}{}r;
+        $want = name_of(git($c->{repo}, 'remote', 'get-url', 'origin'));
+    } else { $want = name_of($c->{url}) }
+    my @clones = grep { -d "$_/.git" && $_ ne $own } glob("\Q$top\E/*");
+    @clones = defined $want ? grep { (name_of(git($_, 'remote', 'get-url', 'origin')) // '') eq $want } @clones : ();
+
+    my @there = @clones;
+    for my $clone (@clones, $c->{kind} eq 'worktree' ? $c->{repo} : ()) {
+        my $list = git($clone, 'worktree', 'list', '--porcelain') // next;
+        my ($main, @linked) = split /\n\n+/, $list;
+        for (@linked) {
+            next if /^(?:locked|prunable)\b/m;
+            push @there, $1 if /^worktree (\Q$top\E\/.+)$/m;
+        }
+    }
+    my (%seen, @done);
+    for my $d (@there) {
+        next if $seen{$d}++ || !-d $d;
+        push @done, $d if finished($d);
+        last if @done == 3;
+    }
+    next unless @done;
+
+    if (defined $reason && (() = $reason =~ /\w{2,}/g) >= 3) {
+        if (open my $log, '>>', "$root/.ct-copies.log") {
+            my $what = $cmd =~ s/\s+/ /gr;
+            $what = substr($what, 0, 200) . '…' if length $what > 200;
+            print $log join("\t", strftime('%Y-%m-%d %H:%M:%S %z', localtime), $ws, $reason =~ s/\s+/ /gr, $what), "\n";
+            close $log;
+        }
+        exit 0;
+    }
+    my $say = "This workspace still holds a finished copy of the repository (everything in it is in main, and nothing in it is unsaved):\n"
+        . join('', map { "  $_ (" . shown($_) . ")\n" } @done)
+        . "Use it for the new work, or remove it first: `git worktree remove <path>` for a worktree, after a look at it.\n"
+        . "If you need another copy all the same, say why in the command, and it runs:\n"
+        . "  CT_COPY_REASON=\"<why, in some words>\" git $c->{kind}" . ($c->{kind} eq 'worktree' ? ' add' : '') . " …\n"
+        . "The reason is kept in $root/.ct-copies.log, where the person reads it.";
+    print JSON::PP->new->utf8->canonical->encode({ hookSpecificOutput => {
+        hookEventName => 'PreToolUse', permissionDecision => 'deny', permissionDecisionReason => $say } }), "\n";
+    exit 0;
+}
+exit 0;

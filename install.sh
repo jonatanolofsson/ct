@@ -11,7 +11,7 @@
 #              without a checkout (curl mode)
 #
 # What it does:
-#   1. installs bin/{ct,ct-autostart,ensure-nix,ct-scratch-guard,ct-profile,ct-manager} into CT_PREFIX,
+#   1. installs bin/{ct,ct-autostart,ensure-nix,ct-scratch-guard,ct-copy-guard,ct-profile,ct-manager} into CT_PREFIX,
 #      and docs/profile-managers.md into ~/.local/share/ct
 #   2. writes the generic workspace conventions into CT_HOME/CLAUDE.md inside
 #      a <!-- BEGIN ct-managed --> marker block (hand edits outside survive;
@@ -55,10 +55,10 @@ fi
 
 # --- 1. binaries (replace only on success; old copies survive any failure) --
 mkdir -p "$CT_PREFIX"
-for tool in ct ct-autostart ensure-nix ct-scratch-guard ct-profile ct-manager; do
+for tool in ct ct-autostart ensure-nix ct-scratch-guard ct-copy-guard ct-profile ct-manager; do
     install -m 0755 "$srcdir/bin/$tool" "$CT_PREFIX/$tool"
 done
-say "installed ct, ct-autostart, ensure-nix, ct-scratch-guard, ct-profile, ct-manager -> $CT_PREFIX"
+say "installed ct, ct-autostart, ensure-nix, ct-scratch-guard, ct-copy-guard, ct-profile, ct-manager -> $CT_PREFIX"
 # The profile managers' brief, which ct-manager init links into each manager
 # workspace as its CLAUDE.md (docs/profile-managers.md).
 mkdir -p "$HOME/.local/share/ct"
@@ -179,6 +179,38 @@ perl -MJSON::PP -e '
     chmod $mode, "$f.ct-tmp"; rename "$f.ct-tmp", $f or die "rename: $!\n";
     print STDERR "ct-install: registered ct-scratch-guard in $f (rm inside .scratch/ no longer prompts)\n";
 ' "$settings" "$CT_PREFIX/ct-scratch-guard" "$CT_HOME"
+
+# --- 3d. another copy of a repository, while a finished one is there ----------
+# "One clone per repository" stood in front of every agent, and one workspace
+# still held 42 worktrees. ct-copy-guard (a PreToolUse hook, beside the scratch
+# guard) refuses a `git worktree add` or `git clone` in a workspace that holds a
+# finished copy, names it, and takes a reason instead. Registered, or repointed
+# if CT_PREFIX/CT_HOME moved; rewritten only when something changes.
+perl -MJSON::PP -e '
+    my ($f, $guard, $home) = @ARGV;
+    local $/; open(my $in, "<", $f) or exit 0; my $raw = <$in>; close $in;
+    my $d = eval { JSON::PP->new->utf8->relaxed->decode($raw) };
+    exit 0 if !defined $d || ref $d ne "HASH" || ref $d->{hooks} ne "HASH" || ref $d->{hooks}{PreToolUse} ne "ARRAY";
+    my $q = sub { my $s = shift; $s =~ s/\x27/\x27\\\x27\x27/g; "\x27$s\x27" };
+    my $want = $q->($guard) . " " . $q->($home);
+    my ($mine, $beside);
+    for my $m (@{ $d->{hooks}{PreToolUse} }) {
+        next unless ref $m eq "HASH" && ref $m->{hooks} eq "ARRAY";
+        for my $h (@{ $m->{hooks} }) {
+            next unless ref $h eq "HASH";
+            $mine = $h if ($h->{command} // "") =~ m{ct-copy-guard\x27? };
+            $beside = $m if ($h->{command} // "") =~ m{ct-scratch-guard\x27? };
+        }
+    }
+    exit 0 if $mine ? $mine->{command} eq $want : !$beside;
+    if ($mine) { $mine->{command} = $want }
+    else { push @{ $beside->{hooks} }, { type => "command", command => $want, timeout => 10 } }
+    my $mode = (stat $f)[2] & 07777;
+    open(my $out, ">", "$f.ct-tmp") or die "write $f.ct-tmp: $!\n";
+    print $out JSON::PP->new->utf8->pretty->canonical->encode($d); close $out;
+    chmod $mode, "$f.ct-tmp"; rename "$f.ct-tmp", $f or die "rename: $!\n";
+    print STDERR "ct-install: registered ct-copy-guard in $f (another copy of a repository needs a reason while a finished one is there)\n";
+' "$settings" "$CT_PREFIX/ct-copy-guard" "$CT_HOME"
 
 # --- 3e. the root deny stops shadowing the scratch guard ---------------------
 # The template denied `Bash(rm -rf /*)` to stop `rm -rf /`. A `*` in a rule matches
