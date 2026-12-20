@@ -188,6 +188,17 @@ setup() {
   ! grep -q -- 'kill-session' "$TMUX_STUB_LOG"
 }
 
+@test "the question about an added directory is reported, in the words Claude 2.1.353 uses" {
+  touch "$HOME/.ct-autostart"
+  echo "claude-agent-one" > "$TMUX_STUB_SESSIONS"
+  mkdir -p "$BATS_TEST_TMPDIR/screens"
+  printf ' Adding a new directory:\n /x/repo\n ❯ No, start without it\n   Yes, add it\n enter to confirm · esc to exit\n' \
+    > "$BATS_TEST_TMPDIR/screens/claude-agent-one"
+  run env TMUX_STUB_SCREENS="$BATS_TEST_TMPDIR/screens" CT_AUTOSTART_NO_WARMUP=1 "$REPO/bin/ct-autostart"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"agent-one: WARNING — running, but waiting at a prompt: enter to confirm"* ]]
+}
+
 @test "a blank or unreadable screen is reported too" {
   touch "$HOME/.ct-autostart"
   printf 'claude-agent-one\nclaude-agent-two\n' > "$TMUX_STUB_SESSIONS"

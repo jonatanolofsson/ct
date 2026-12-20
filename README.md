@@ -37,10 +37,30 @@ Settings are environment variables, never flags. Every argument is forwarded to 
 | `CT_AUTOSTART_LOGIN_RETRY` | seconds ct-autostart waits between tries of a failing Claude login at start (default `30 60 120 300 600 900`); while it fails, `~/.ct-login-needed` says what to do, and `--loop` restarts the agents that started without it once it works |
 | `CT_KEEP_MODE` | resume a conversation in the permission mode it was left in, even accept-edits or manual (see below) |
 | `CT_KEEP_MODEL` | resume a conversation on the model and effort Claude picks, not the ones it last ran with |
+| `CT_NO_REPO_SKILLS` | don't load the skills, commands and subagents of the repos in the workspace (see below) |
 
 ct also *exports* two variables into every agent it starts, so the workspace conventions' "Add a repo"
 recipe runs as written: `CT_WORKSPACE` (the agent's workspace) and `WORKSPACE_ROOT` (the root holding
 `.gitcache/`, `.env` and `.kubeconfig`). A pinned session gets the workspace that holds its directory.
+
+### A repo's skills load, though the agent starts above the repo
+
+Claude Code loads `.claude/skills`, `.claude/commands` and `.claude/agents` from the directory it starts in and
+those above it. ct starts it at the workspace root, above the repos, so it adds every first-level directory of the
+workspace, where the repos are checked out, with `--add-dir`, at every start.
+
+- **Names.** Where two repos have a skill of the same name, the repo that the workspace is named after keeps the
+  plain name, and the other's is prefixed with its repo (`/ruskin:req`). After it come the other clones by name,
+  and then worktrees and anything else, so an old worktree never takes the plain name from a clone.
+- **Trust.** Claude asks at every start about an added repo it has no trust recorded for, and an agent started
+  detached would wait there. So once you have trusted a workspace, ct records the same trust for the repos checked
+  out in it: their skills, commands and subagents can run commands. Keep a repository you have not read out of the
+  first level (in `.scratch/`, say). A worktree of a repository outside the workspace is left out.
+- **Room.** Claude gives the list of skills 1% of the model's context, and shortens the descriptions to fit. With 6
+  directories that hold the same 11 skills, the part that says when to use a skill was cut off; with 40, all but a
+  few words (claude 2.1.353). So remove a worktree when its work is done.
+- **What it does not load.** A repo's hooks, settings and `.mcp.json`: Claude takes those from the start directory
+  alone. A repo added while the agent runs is loaded at the next start; until then, `/add-dir <clone>` does it.
 
 ### Permissions: nothing asks by rule
 
