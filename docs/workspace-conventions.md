@@ -55,6 +55,10 @@ Tear down = confirm each clone is clean and pushed (`git status`; nothing unpush
 The canonical creds here are untouched — only the symlinks go. So is a profile in `.profiles/`: it outlives
 any one workspace.
 
+**One copy of a repo is enough, as a rule.** A `git worktree add` or `git clone` is refused while your workspace holds a
+finished copy of that repo (everything in it is in main, nothing unsaved): use that one, or remove it first. When you do
+need another, say why: `CT_COPY_REASON="<why>" git worktree add …`. The person reads the reasons in `.ct-copies.log` here.
+
 ## Shared object cache — clone with `--reference` so sessions don't each store the same objects
 Every session cloning the same repos means N copies of identical git objects on disk. Bare **mirror caches**
 under `.gitcache/` (beside this file) hold one shared copy; new clones borrow from them via git "alternates" and

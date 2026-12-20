@@ -114,6 +114,17 @@ guard_cmd() { printf "'%s' '%s'" "$CT_PREFIX/ct-scratch-guard" "$CT_HOME"; }
   json '@{$d->{hooks}{PreToolUse}} == 2 && $d->{hooks}{PreToolUse}[0]{hooks}[0]{command} eq "/x/pkill-guard.sh"'
 }
 
+@test "the copy guard is registered beside the scratch guard, once, and follows a moved CT_HOME" {
+  run bash "$REPO/install.sh"; [ "$status" -eq 0 ]
+  [ -x "$CT_PREFIX/ct-copy-guard" ]
+  local f="$HOME/.claude/settings.json" q='[.hooks.PreToolUse[].hooks[].command | select(contains("ct-copy-guard"))]'
+  jq -e --arg w "'$CT_PREFIX/ct-copy-guard' '$CT_HOME'" "$q == [\$w]" "$f"
+  run bash "$REPO/install.sh"; [ "$status" -eq 0 ]
+  [[ $output != *"registered ct-copy-guard"* ]]
+  CT_HOME="$CT_HOME-moved" run bash "$REPO/install.sh"; [ "$status" -eq 0 ]
+  jq -e --arg w "'$CT_PREFIX/ct-copy-guard' '$CT_HOME-moved'" "$q == [\$w]" "$f"
+}
+
 @test "re-running does not register the guard twice or rewrite the file" {
   "$REPO/install.sh" 2>/dev/null
   h1=$(sha256sum < "$HOME/.claude/settings.json")

@@ -109,6 +109,12 @@ Taking ask rules away must not hand the decision to nobody, so three things go w
 - **The scratch guard allows a whole command or nothing.** A hook's allow covers the entire Bash call, so
   `rm <scratch file> && git push --force` gets none.
 
+- **Another copy of a repository needs a reason while a finished one is there.** `ct-copy-guard`, a hook beside
+  the scratch guard, refuses a `git worktree add` or `git clone` in a workspace that still holds a copy whose
+  work is all in main and which has nothing unsaved. It names that copy. One workspace held 42 worktrees of a
+  repository, 32 of them finished. `CT_COPY_REASON="<why>" git worktree add …` lets the command through, and the
+  reason is kept in `.ct-copies.log` at the workspace root. Where the guard cannot tell, it stays silent.
+
 Outside auto mode Claude Code prompts for every command no allow rule covers, with or without ask rules. In
 bypass mode nothing asks at all: the ask rules were the one guard there, and ct does not set that mode up.
 
