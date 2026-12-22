@@ -16,7 +16,9 @@
 # untracked files included) and everything in it is in main, judged by content
 # (`git cherry`), since a merge queue rebases what it lands. A copy that has had
 # no commit of its own looks the same on its first day, so it counts only once
-# nothing has happened in it for a day. A locked worktree never counts.
+# nothing has happened in it for a day: HEAD and its log have not moved. The
+# index is no sign of use, since any `git status` rewrites it (a restart left
+# every finished copy looking busy for a day). A locked worktree never counts.
 #
 # What is looked at: the linked worktrees of the repository anywhere in the
 # workspace, and its clones in the workspace's first level. The clone that a
@@ -213,7 +215,7 @@ sub finished {    # a checkout -> true when nothing in it would be lost, and not
     return 1 if $log =~ /^(?:commit|cherry-pick|rebase|am)\b/m;
     my $gitdir = git($d, 'rev-parse', '--absolute-git-dir') // return 0;
     chomp $gitdir;
-    my ($last) = sort { $b <=> $a } map { (stat "$gitdir/$_")[9] // 0 } qw(HEAD index logs/HEAD);
+    my ($last) = sort { $b <=> $a } map { (stat "$gitdir/$_")[9] // 0 } qw(HEAD logs/HEAD);
     return $last && time - $last > 86400;
 }
 

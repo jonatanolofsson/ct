@@ -51,6 +51,9 @@ runs() { run ask "$@"; [[ $status -eq 0 && -z $output ]] || { echo "not let thro
   runs "git worktree add -b b ../big-b origin/main"
   idle
   refused "git worktree add -b b ../big-b origin/main"
+  touch "$WS/big-a/one"; git -C "$WS/big-a" status --porcelain >/dev/null   # a plain status rewrites the index
+  (( $(perl -e 'print time - (stat shift)[9]' "$WS/big/.git/worktrees/big-a/index") < 60 ))
+  refused "git worktree add -b b ../big-b origin/main"   # and that is no use of the copy
   git -C "$WS/big" worktree lock "$WS/big-a"
   runs "git worktree add -b b ../big-b origin/main"     # locked: someone keeps it on purpose
 }
