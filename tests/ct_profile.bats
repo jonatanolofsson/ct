@@ -811,6 +811,52 @@ FORK=33333333-3333-3333-3333-333333333333
   grep -qx 'ct_profile=old' "$HOME/dev/work/.envrc"
 }
 
+@test "trim moves the pins of the conversation it shortens to the new id, and no other pin" {
+  w="$HOME/dev/agent-alpha"; key="$(printf '%s' "$w" | tr -c 'A-Za-z0-9' '-')"
+  d="$HOME/.claude/projects/$key"; id=11111111-1111-1111-1111-111111111111
+  compacted_transcript "$d" "$id"
+  pin_record agent-alpha "$id" "$w"
+  pin_record alpha-fork "$FORK" "$w"
+  pin_record elsewhere "$id" "$HOME/dev/agent-beta"   # the same id, of another directory's copy
+  run "$REPO/bin/ct-profile" trim "$d/$id.jsonl"
+  [ "$status" -eq 0 ]
+  new="${lines[-1]}"
+  [ "$(cat "$HOME/.local/share/ct/sessions/agent-alpha")" = "claude $new agent-alpha $w" ]
+  [ "$(cat "$HOME/.local/share/ct/sessions/alpha-fork")" = "claude $FORK alpha-fork $w" ]
+  [ "$(cat "$HOME/.local/share/ct/sessions/elsewhere")" = "claude $id elsewhere $HOME/dev/agent-beta" ]
+}
+
+# Observed 2026-12-29: a start had shortened the main conversation of a workspace
+# with a fork, its pin kept the old id, and the next transfer could not follow it.
+@test "a workspace with two pinned conversations is shortened, restarted and moved, each under its own pin" {
+  "$REPO/bin/ct-profile" new old; signed_in old
+  "$REPO/bin/ct-profile" new new; signed_in new
+  key="$(ws_in_profile work old)"; w="$HOME/dev/work"
+  main=22222222-2222-2222-2222-222222222222
+  linked_transcript "$P/old/claude/projects/$key" "$FORK"
+  echo '{"type":"user","uuid":"in-main","sessionId":"'"$main"'"}' >> "$P/old/claude/projects/$key/$main.jsonl"
+  echo '{"type":"user","uuid":"in-fork","sessionId":"'"$FORK"'"}' >> "$P/old/claude/projects/$key/$FORK.jsonl"
+  pin_record work "$main" "$w"
+  pin_record work-fork "$FORK" "$w"
+  pin_of() { local id; read -r _ id _ < "$HOME/.local/share/ct/sessions/$1"; echo "$id"; }
+  for _ in 1 2; do   # two starts, each shortening it again
+    : > "$TMUX_STUB_SESSIONS"
+    (cd "$w" && CLAUDE_CONFIG_DIR="$P/old/claude" CT_TRIM_AT=1 "$REPO/bin/ct")
+    grep -q in-main "$P/old/claude/projects/$key/$(pin_of work).jsonl"
+    [ "$(pin_of work-fork)" = "$FORK" ]
+  done
+  [ "$(pin_of work)" != "$main" ]
+  printf 'claude-work-fork\n' >> "$TMUX_STUB_SESSIONS"
+  : > "$TMUX_STUB_LOG"
+  run "$REPO/bin/ct-profile" transfer work new
+  [ "$status" -eq 0 ]
+  [[ $output != *"names conversation"* ]]
+  grep -q in-main "$P/new/claude/projects/$key/$(pin_of work).jsonl"
+  grep -q in-fork "$P/new/claude/projects/$key/$(pin_of work-fork).jsonl"
+  grep -q -- "-s claude-work .*--resume $(pin_of work) " "$TMUX_STUB_LOG"
+  grep -q -- "-s claude-work-fork .*--resume $(pin_of work-fork) " "$TMUX_STUB_LOG"
+}
+
 @test "a pinned record naming a conversation no profile holds is reported, not started" {
   "$REPO/bin/ct-profile" new old; signed_in old
   "$REPO/bin/ct-profile" new new; signed_in new

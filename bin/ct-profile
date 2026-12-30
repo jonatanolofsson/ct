@@ -649,9 +649,10 @@ ws_key() { printf '%s' "${1##*/}" | tr -c 'A-Za-z0-9_-' '-'; }   # as ct-autosta
 # and not only at a move. The copy is the same account's (same_copy), under a
 # new id, cut at its newest compaction if keep_rows is not enough; the
 # original is kept beside it as <id>.jsonl.pre-trim-<time>, where ct no longer
-# picks it. Prints the new id; exit 2 refused.
+# picks it. A pin on the conversation follows it to the new id. Prints the new
+# id; exit 2 refused.
 trim() { # transcript
-  local f="${1:-}" dir id cfg new lines was at="${CT_TRIM_AT:-90000}"
+  local f="${1:-}" dir id cfg new lines was pin a sid pname pdir at="${CT_TRIM_AT:-90000}"
   [[ $# -eq 1 && -f $f && $f == *.jsonl ]] || die "usage: ct-profile trim <conversation .jsonl>"
   dir="$(cd "$(dirname "$f")" && pwd)"; id="$(basename "$f" .jsonl)"
   cfg="$(cd "$dir/../.." && pwd)"   # <config>/projects/<key>/<id>.jsonl
@@ -679,6 +680,16 @@ trim() { # transcript
   if [[ -d $cfg/file-history/$id ]]; then mkdir -p "$cfg/file-history/$new"; cp -a "$cfg/file-history/$id/." "$cfg/file-history/$new/"; fi
   if [[ -d $cfg/uploads/$id ]]; then mkdir -p "$cfg/uploads/$new"; cp -a "$cfg/uploads/$id/." "$cfg/uploads/$new/"; fi
   mv "$f" "$f.pre-trim-$(date -u +%Y%m%dT%H%M%S)"
+  # A pin names its conversation by id, so it follows this one to the new id:
+  # left behind, it names a file that is gone, and neither the next start nor
+  # the next transfer finds the conversation it stands for.
+  for pin in "$pins"/*; do
+    [[ -f $pin ]] || continue
+    read -r a sid pname pdir < "$pin" || true
+    [[ $a == claude && $sid == "$id" && "$(key "$pdir")" == "${dir##*/}" ]] || continue
+    printf 'claude %s %s %s\n' "$new" "$pname" "$pdir" > "$pin" ||
+      echo "ct-profile: could not move the pin $pname to $new" >&2
+  done
   echo "ct-profile: $id had $was lines; carrying on as $new, $lines lines (the original is kept as $id.jsonl.pre-trim-*)" >&2
   if (( lines >= rc_scan_lines )); then
     echo "ct-profile: $new still has $lines lines; Remote Control will show it without its history (it scans at most $rc_scan_lines)" >&2

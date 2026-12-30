@@ -491,6 +491,27 @@ mkpin() { # name session-id dir
   ! grep -q -- 'stray-3333' "$TMUX_STUB_LOG"
 }
 
+@test "a shortened conversation keeps its workspace's pin: the next start resumes it, not a newer one" {
+  id=11111111-2222-3333-4444-555555555555; fork=99999999-2222-3333-4444-555555555555
+  mkts "$HOME/dev/agent-alpha" "$id" 60
+  mkts "$HOME/dev/agent-alpha" "$fork" 60
+  mkpin agent-alpha "$id" "$HOME/dev/agent-alpha"
+  mkpin alpha-fork "$fork" "$HOME/dev/agent-alpha"
+  ( cd "$HOME/dev/agent-alpha" && CT_TRIM_AT=55 "$REPO/bin/ct" )
+  read -r _ new _ < "$HOME/.local/share/ct/sessions/agent-alpha"
+  [ "$new" != "$id" ]
+  [ "$(cat "$HOME/.local/share/ct/sessions/agent-alpha")" = "claude $new agent-alpha $HOME/dev/agent-alpha" ]
+  grep -q -- "-s claude-agent-alpha .*--resume $new" "$TMUX_STUB_LOG"
+  [ "$(cat "$HOME/.local/share/ct/sessions/alpha-fork")" = "claude $fork alpha-fork $HOME/dev/agent-alpha" ]
+  sleep 1
+  mkts "$HOME/dev/agent-alpha" "stray-3333" 200      # newer, and pinned by no one
+  : > "$TMUX_STUB_LOG"; : > "$TMUX_STUB_SESSIONS"
+  run bash -c "cd '$HOME/dev/agent-alpha' && '$REPO/bin/ct'"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"which is not under"* ]]
+  grep -q -- "-s claude-agent-alpha .*--resume $new" "$TMUX_STUB_LOG"
+}
+
 @test "a workspace pin whose conversation is gone: the newest is resumed, and ct says why" {
   mkpin agent-alpha gone-0000 "$HOME/dev/agent-alpha"
   mkts "$HOME/dev/agent-alpha" "main-1111" 200
