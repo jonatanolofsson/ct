@@ -253,7 +253,8 @@ transfer. The back-fill itself is capped by Claude Code at the last 200 events.
 **ct does the same at every start, not only at a move.** A conversation goes on growing after a transfer, and each
 resume opens a new remote session. So before ct resumes a conversation of `CT_TRIM_AT` lines or more (90 000 by
 default, `0` never), it resumes a shorter copy under a new id (`ct-profile trim`), and keeps the original beside it
-as `<id>.jsonl.pre-trim-<time>`. A pinned session (`CT_SESSION_ID`) is resumed as it is.
+as `<id>.jsonl.pre-trim-<time>`. A pinned session (`CT_SESSION_ID`) is shortened
+the same way, and its record follows it to the new id.
 
 **Files the agent sent you come along.** A file sent with `SendUserFile` is stored in the claude.ai account that
 was signed in, and another account cannot open it: the new remote session would say "Image unavailable". So a
