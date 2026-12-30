@@ -842,11 +842,11 @@ FORK=33333333-3333-3333-3333-333333333333
   for _ in 1 2; do   # two starts, each shortening it again
     : > "$TMUX_STUB_SESSIONS"
     (cd "$w" && CLAUDE_CONFIG_DIR="$P/old/claude" CT_TRIM_AT=1 "$REPO/bin/ct")
+    (cd "$w" && CLAUDE_CONFIG_DIR="$P/old/claude" CT_TRIM_AT=1 CT_SESSION_ID="$(pin_of work-fork)" CT_NAME=work-fork "$REPO/bin/ct")
     grep -q in-main "$P/old/claude/projects/$key/$(pin_of work).jsonl"
-    [ "$(pin_of work-fork)" = "$FORK" ]
+    grep -q in-fork "$P/old/claude/projects/$key/$(pin_of work-fork).jsonl"
   done
-  [ "$(pin_of work)" != "$main" ]
-  printf 'claude-work-fork\n' >> "$TMUX_STUB_SESSIONS"
+  [ "$(pin_of work)" != "$main" ] && [ "$(pin_of work-fork)" != "$FORK" ]
   : > "$TMUX_STUB_LOG"
   run "$REPO/bin/ct-profile" transfer work new
   [ "$status" -eq 0 ]

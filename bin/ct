@@ -687,15 +687,16 @@ fi
 # a shorter copy (ct-profile trim): a resume opens a new Remote Control session,
 # and Claude Code back-fills its history only from a transcript under 100 000
 # lines. Over that it comes up empty and nameless, at every start, while the
-# conversation itself goes on growing. Not one started by its
-# id (CT_SESSION_ID); a pin under the workspace's own name follows the copy
-# (ct-profile trim). Should the trim fail, the conversation is resumed as it is.
+# conversation itself goes on growing. A pin on it
+# follows the copy (ct-profile trim), so a pinned session is shortened like any
+# other. Should the trim fail, the conversation is resumed as it is.
 trim_at="${CT_TRIM_AT:-90000}"
-if [[ -n $sid && -z $pinned && $agent == claude && $trim_at =~ ^[0-9]+$ ]] && ((trim_at > 0)) &&
+if [[ -n $sid && $agent == claude && $trim_at =~ ^[0-9]+$ ]] && ((trim_at > 0)) &&
    (( $(wc -l < "$(transcripts "$workspace")/$sid.jsonl") >= trim_at )); then
   if trimmed="$("$(dirname "$(readlink -f "$0")")/ct-profile" trim "$(transcripts "$workspace")/$sid.jsonl")" &&
      [[ -f "$(transcripts "$workspace")/$trimmed.jsonl" ]]; then
     sid="$trimmed"
+    if [[ -n $pinned ]]; then pinned="$sid"; fi   # the id its record is written with, below
   else
     echo "ct: could not shorten $sid for Remote Control; resuming it as it is" >&2
   fi

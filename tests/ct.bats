@@ -512,6 +512,20 @@ mkpin() { # name session-id dir
   grep -q -- "-s claude-agent-alpha .*--resume $new" "$TMUX_STUB_LOG"
 }
 
+@test "pinned: a long conversation is shortened like any other, and its record names the copy" {
+  id=11111111-2222-3333-4444-555555555555
+  mkts "$HOME/dev/agent-alpha" "$id" 60
+  ( cd "$HOME/dev/agent-alpha" && CT_TRIM_AT=55 CT_SESSION_ID="$id" CT_NAME=alpha-fork "$REPO/bin/ct" )
+  read -r _ new _ < "$HOME/.local/share/ct/sessions/alpha-fork"
+  [ "$new" != "$id" ]
+  [ "$(cat "$HOME/.local/share/ct/sessions/alpha-fork")" = "claude $new alpha-fork $HOME/dev/agent-alpha" ]
+  grep -q -- "-s claude-alpha-fork .*--resume $new" "$TMUX_STUB_LOG"
+  # the next start, from the record as ct-autostart reads it
+  : > "$TMUX_STUB_LOG"; : > "$TMUX_STUB_SESSIONS"
+  ( cd "$HOME/dev/agent-alpha" && CT_SESSION_ID="$new" CT_NAME=alpha-fork "$REPO/bin/ct" )
+  grep -q -- "-s claude-alpha-fork .*--resume $new" "$TMUX_STUB_LOG"
+}
+
 @test "a workspace pin whose conversation is gone: the newest is resumed, and ct says why" {
   mkpin agent-alpha gone-0000 "$HOME/dev/agent-alpha"
   mkts "$HOME/dev/agent-alpha" "main-1111" 200
