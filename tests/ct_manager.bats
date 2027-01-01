@@ -9,7 +9,7 @@ setup() {
   unset WORKSPACE_ROOT CT_WORKSPACE_ROOT CT_PROFILE CT_FRESH XDG_CONFIG_HOME CLAUDE_CONFIG_DIR
   export TMUX_STUB_LOG="$BATS_TEST_TMPDIR/tmux.log" TMUX_STUB_SESSIONS="$BATS_TEST_TMPDIR/sessions" CT_DETACH=1
   : > "$TMUX_STUB_LOG"; : > "$TMUX_STUB_SESSIONS"
-  export CT_WATCH_INTERVAL=1
+  export CT_WATCH_INTERVAL=1 CT_STATUS_FRESH=0   # every round works status out; a test of sharing sets it
   R="$HOME/dev"; P="$R/.profiles"
   for p in a b c; do mkdir -p "$P/$p/claude"; echo '{"oauthAccount":{"organizationUuid":"0b0b0b0b-0000-0000-0000-00000000000'"${#p}"'"}}' > "$P/$p/claude/.claude.json"; done
   printf 'MANAGED=(a b c)\n' > "$P/managers.conf"
@@ -366,4 +366,57 @@ ci_setup() { # gh stubs that log their argv and the secret they were handed
   [ "$status" -eq 2 ]
   [[ $output == *"FAILED to set CLAUDE_CODE_OAUTH_TOKEN in o/two"* ]]
   grep -qx 'CI_PROFILE=a' "$P/managers.conf"
+}
+
+@test "status reads only what changed since its last round, and keeps what it found" {
+  ws w1 a
+  said a w1 '-1 hour' "$(weekly '+2 days')"
+  run "$REPO/bin/ct-manager" status
+  [[ ${lines[0]} == $'a\tout\t'* ]]
+  # a transcript nobody writes to any more is not read again; the outage stays known
+  chmod 000 "$P/a/claude/projects/"*/s.jsonl
+  run "$REPO/bin/ct-manager" status
+  chmod 644 "$P/a/claude/projects/"*/s.jsonl
+  [[ ${lines[0]} == $'a\tout\t'* ]]
+  # a real reply written since is read, and the profile is back
+  said a w1 '-1 min'
+  run "$REPO/bin/ct-manager" status
+  [[ ${lines[0]} == $'a\tok\t-\t-\tw1' ]]
+}
+
+@test "status with nothing kept skips transcripts last written over 8 days ago" {
+  ws w1 a; ws w2 b
+  said a w1 '-10 days' "$(weekly '-4 days')"
+  said b w2 '-1 hour' "$(weekly '+2 days')"
+  touch -d '-9 days' "$P/a/claude/projects/"*/s.jsonl
+  run "$REPO/bin/ct-manager" status
+  [[ ${lines[0]} == $'a\tok\t-\t-\tw1' ]]
+  [[ ${lines[1]} == $'b\tout\t'*$'\tw2' ]]
+}
+
+@test "watch takes the status another manager worked out while it is fresh" {
+  ws w1 a
+  said a w1 '-1 hour'
+  run "$REPO/bin/ct-manager" status
+  [[ ${lines[0]} == $'a\tok\t'* ]]
+  said a w1 '-1 min' "$(weekly '+2 days')"
+  CT_STATUS_FRESH=3600 watch_as b
+  [ "$status" -eq 124 ]                  # the shared status is fresh, and says ok
+  CT_STATUS_FRESH=0 watch_as b
+  [[ $output == "OUT a "*" w1" ]]        # worked out anew, it is out
+}
+
+@test "status costs one find and one jq per profile, however many folders it holds" {
+  ws w1 a
+  for i in $(seq 1 300); do mkdir -p "$P/a/claude/projects/old-$i"; echo '{"type":"user"}' > "$P/a/claude/projects/old-$i/s.jsonl"; done
+  said a w1 '-1 hour' "$(weekly '+2 days')"
+  mkdir -p "$BATS_TEST_TMPDIR/bin"   # jq and find that count their runs
+  for t in jq find; do
+    printf '#!/usr/bin/env bash\necho x >> "%s/%s.runs"\nexec %s "$@"\n' "$BATS_TEST_TMPDIR" "$t" "$(command -v "$t")" > "$BATS_TEST_TMPDIR/bin/$t"
+    chmod +x "$BATS_TEST_TMPDIR/bin/$t"
+  done
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run "$REPO/bin/ct-manager" status
+  [[ ${lines[0]} == $'a\tout\t'* ]]
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/jq.runs")" -eq 1 ]     # only a has transcripts: one for its 301 folders, none for b and c
+  [ "$(wc -l < "$BATS_TEST_TMPDIR/find.runs")" -eq 1 ]
 }
