@@ -54,6 +54,11 @@
 # ("You've hit your weekly limit · resets Nov 23, 8pm (UTC)", which Claude Code
 # writes as a synthetic assistant turn) is newer than its newest real reply,
 # and its reset has not passed. A real reply after it means the limit is gone.
+#
+# A watch checks every CT_WATCH_INTERVAL seconds (60). It takes the status the
+# host's last round left while that is under CT_STATUS_FRESH seconds old (30),
+# so a host works it out at most twice a minute, whatever the number of managers,
+# and that round reads only the transcripts written since the one before.
 set -uo pipefail
 
 root="${WORKSPACE_ROOT:-${CT_WORKSPACE_ROOT:-$HOME/dev}}"
@@ -112,30 +117,83 @@ reset_epoch() { # <limit text> <limit timestamp>: when it resets, or nothing
   echo "$r"
 }
 
-scan() { # profile: newest real reply, newest limit, its text
-  local d f
-  for d in "$root/.profiles/$1/claude/projects"/*/; do
-    # shellcheck disable=SC2012  # newest by mtime; the names are session uuids
-    f=$(ls -t "$d"*.jsonl 2>/dev/null | head -1)
-    [[ -n $f ]] || continue
-    tail -n 400 "$f" | jq -r 'select(.type=="assistant") | [.timestamp,
-        (if .message.model == "<synthetic>" then ((.message.content[0].text // "") | gsub("\t";" ")) else "REAL" end)] | @tsv' 2>/dev/null
-  done | awk -F'\t' '
+# scan: a profile's newest real reply, newest limit and its text. It reads only
+# what was written since its last round: the transcripts changed since a mark
+# (one find, one tail, one jq for all of them), merged into the result it kept
+# (<state>/scan.<profile>). The newest of each only grows, so the kept result
+# stays right while nothing new is written: an outage stays known. A profile
+# can hold thousands of folders (one per merge review, per fork), and reading
+# every one each minute, in every manager, was most of a host's processor.
+# With nothing kept, it reads the transcripts written in the last 8 days: a
+# limit resets within a week, so an older one cannot make a profile out, and
+# an older reply cannot outdate a newer limit.
+scan() {
+  local p="$1" c="$state_dir/scan.$1" m="$state_dir/scan.$1.mark" dir="$root/.profiles/$1/claude/projects"
+  local next="$m.next" kept=$'-\t-\t-'
+  local -a since=(-mtime -8)
+  mkdir -p "$state_dir"
+  if [[ -s $c && -e $m ]]; then kept="$(<"$c")"; since=(-newer "$m"); fi
+  : > "$next"   # before the find: what is written while it runs is read next time too
+  {
+    printf '%s\n' "$kept"
+    if [[ -d $dir ]]; then   # a transcript gone before tail reads it is no failure
+      find "$dir" -mindepth 2 -maxdepth 2 -name '*.jsonl' "${since[@]}" -print0 2>/dev/null |
+        xargs -0 -r tail -q -n 400 2>/dev/null |
+        jq -rR 'fromjson? | select(.type=="assistant") | [.timestamp,
+          (if .message.model == "<synthetic>" then ((.message.content[0].text // "") | gsub("\t";" ")) else "REAL" end)] | @tsv' 2>/dev/null || true
+    fi
+  } | awk -F'\t' '
+    NR == 1 { if ($1 != "-") r = $1; if ($2 != "-") { l = $2; lt = $3 }; next }
     $2 == "REAL" { if ($1 > r) r = $1; next }
     $2 ~ /hit your .*limit/ { if ($1 > l) { l = $1; lt = $2 } }
-    END { printf "%s\t%s\t%s\n", (r == "" ? "-" : r), (l == "" ? "-" : l), (lt == "" ? "-" : lt) }'
+    END { printf "%s\t%s\t%s\n", (r == "" ? "-" : r), (l == "" ? "-" : l), (lt == "" ? "-" : lt) }' > "$c.ct-tmp" &&
+    mv "$c.ct-tmp" "$c" && mv "$next" "$m"
+  cat "$c"
 }
 
-on_profile() { # profile: the workspaces whose .envrc names it
-  local e
+# The workspaces on each profile, from their .envrc's ct_profile= line: read by
+# bash itself, one pass for all profiles.
+declare -A on=()
+read_envrcs() {
+  local e w line
+  on=()
   for e in "$root"/*/.envrc; do
-    grep -qx "ct_profile=$1" "$e" 2>/dev/null && basename "$(dirname "$e")"
-  done | tr '\n' ' ' | sed 's/ $//'
+    [[ -f $e ]] || continue
+    w="${e%/.envrc}"; w="${w##*/}"
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line == ct_profile=* ]] || continue
+      line="${line#ct_profile=}"; [[ -n $line ]] && on[$line]+="${on[$line]:+ }$w"
+      break
+    done < "$e"
+  done
+}
+on_profile() { echo "${on[$1]:-}"; }
+
+# status: worked out by one process at a time, which leaves it for the others
+# (<state>/status). A watch takes it while it is fresh (CT_STATUS_FRESH
+# seconds, 30), so a host does one round per interval, not one per manager.
+# `ct-manager status` always works it out anew.
+status_fresh() {
+  local f="$state_dir/status" t
+  [[ -f $f ]] || return 1
+  t=$(stat -c %Y "$f" 2>/dev/null) || return 1
+  (( ${EPOCHSECONDS:-$(date +%s)} - t < ${CT_STATUS_FRESH:-30} ))
+}
+status() { # [shared]: one line per profile, as status_compute
+  local fd=""
+  mkdir -p "$state_dir"
+  if [[ ${1:-} == shared ]] && status_fresh; then cat "$state_dir/status"; return; fi
+  if command -v flock >/dev/null; then exec {fd}>>"$state_dir/lock"; flock "$fd"; fi
+  if [[ ${1:-} == shared ]] && status_fresh; then cat "$state_dir/status"
+  else status_compute > "$state_dir/status.ct-tmp" && mv "$state_dir/status.ct-tmp" "$state_dir/status" && cat "$state_dir/status"; fi
+  [[ -n $fd ]] && exec {fd}>&-
+  return 0
 }
 
-status() { # one line per profile: name state reset hit workspaces (tab-separated)
+status_compute() { # one line per profile: name state reset hit workspaces (tab-separated)
   local p real lim text state reset hit r now
   now=$(date -u +%s)
+  read_envrcs
   for p in "${MANAGED[@]}"; do
     IFS=$'\t' read -r real lim text < <(scan "$p")
     state=ok reset=- hit=-
@@ -231,7 +289,7 @@ watch() {
     while IFS=$'\t' read -r p s r h w; do
       st[$p]=$s; rs[$p]=$r; ht[$p]=$h; wss[$p]=$w
       for ws in $w; do where[$ws]=$p; done
-    done < <(status)
+    done < <(status shared)
     now=$(date -u +%s); day=$(date -u +%F)
     for f in "$state_dir"/notify.*."$me"; do
       [[ -f $f ]] || continue
@@ -299,7 +357,7 @@ watch() {
       # I bill the CI review and have just come back: its runs that hit the
       # limit are to run again, once per outage (its newest hit), within a week
       if [[ $CI_PROFILE == "$me" ]] && ((${#CI_SECRETS[@]})); then
-        IFS=$'\t' read -r _ lim _ < <(scan "$me")
+        lim=-; [[ -s $state_dir/scan.$me ]] && IFS=$'\t' read -r _ lim _ < "$state_dir/scan.$me"   # kept by this round's status
         if [[ $lim != - && ! -e $state_dir/rerun.$me.$lim ]] && ((now - $(date -u -d "$lim" +%s) < 7 * 86400)); then
           out+=("RERUN $lim ${CI_SECRETS[*]}"); touch "$state_dir/rerun.$me.$lim"
         fi
